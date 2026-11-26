@@ -6,9 +6,13 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	stdpath "path"
+	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
@@ -23,7 +27,21 @@ const (
 	maxPageSize     = 200
 	maxListPages    = 500
 	linkCacheExpiry = 30 * time.Minute
+	maxReadmeBytes  = 64 << 10
 )
+
+var readmePasswordPattern = regexp.MustCompile(`(?im)^[>\-\*\s]*(?:解压密码|解压码|密码)\s*[:：]\s*([^\r\n]+)`)
+
+type shallowDirSnapshot struct {
+	readmePath string
+	coverName  string
+	cachedAt   time.Time
+}
+
+type cachedDirInfoEntry struct {
+	info     *driver.DirInfo
+	cachedAt time.Time
+}
 
 // GalGames lists the public file library of gal.games. Listing uses
 // GET /files?path=…&page=…&pageSize=…; downloads use GET /files/download?path=…,
@@ -31,6 +49,10 @@ const (
 type GalGames struct {
 	model.Storage
 	Addition
+
+	mu          sync.RWMutex
+	shallowDirs map[string]shallowDirSnapshot
+	dirInfos    map[string]cachedDirInfoEntry
 }
 
 func (d *GalGames) Config() driver.Config {
@@ -72,11 +94,16 @@ func (d *GalGames) Init(ctx context.Context) error {
 }
 
 func (d *GalGames) Drop(ctx context.Context) error {
+	d.mu.Lock()
+	d.shallowDirs = nil
+	d.dirInfos = nil
+	d.mu.Unlock()
 	return nil
 }
 
 func (d *GalGames) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
-	p := apiPath(dir.GetPath())
+	dirPath := utils.FixAndCleanPath(dir.GetPath())
+	p := apiPath(dirPath)
 	var objs []model.Obj
 	for page := 1; page <= maxListPages; page++ {
 		resp, err := d.listPage(ctx, p, page, d.PageSize)
@@ -87,10 +114,185 @@ func (d *GalGames) List(ctx context.Context, dir model.Obj, args model.ListArgs)
 			objs = append(objs, toObj(item.Attributes))
 		}
 		if !resp.Meta.HasNext || len(resp.Data) == 0 {
+			d.recordShallowDir(dirPath, objs, args.Refresh)
 			return objs, nil
 		}
 	}
 	return nil, fmt.Errorf("gal.games listing of %q exceeded %d pages", p, maxListPages)
+}
+
+func (d *GalGames) recordShallowDir(dirPath string, objs []model.Obj, refresh bool) shallowDirSnapshot {
+	dirPath = utils.FixAndCleanPath(dirPath)
+	var snap shallowDirSnapshot
+	snap.cachedAt = time.Now()
+	for _, obj := range objs {
+		if obj == nil || obj.IsDir() {
+			continue
+		}
+		name := obj.GetName()
+		if snap.readmePath == "" && strings.EqualFold(name, "readme.md") {
+			snap.readmePath = obj.GetPath()
+			if snap.readmePath == "" {
+				snap.readmePath = stdpath.Join(dirPath, name)
+			}
+		}
+		if isCoverImageName(name) {
+			lower := strings.ToLower(name)
+			if snap.coverName == "" || strings.HasPrefix(lower, "cover.") || strings.HasPrefix(lower, "folder.") {
+				snap.coverName = name
+			}
+		}
+	}
+	d.mu.Lock()
+	if d.shallowDirs == nil {
+		d.shallowDirs = make(map[string]shallowDirSnapshot)
+	}
+	d.shallowDirs[dirPath] = snap
+	if refresh && d.dirInfos != nil {
+		delete(d.dirInfos, dirPath)
+	}
+	d.mu.Unlock()
+	return snap
+}
+
+func isCoverImageName(name string) bool {
+	switch strings.ToLower(stdpath.Ext(name)) {
+	case ".jpg", ".jpeg", ".png", ".webp", ".avif":
+		return true
+	default:
+		return false
+	}
+}
+
+func (d *GalGames) effectiveSourceNote() string {
+	note := strings.TrimSpace(d.SourceNote)
+	if note == "" {
+		return defaultSourceNote
+	}
+	return note
+}
+
+func (d *GalGames) DirInfo(ctx context.Context, actualPath string) (*driver.DirInfo, error) {
+	root := d.GetRootPath()
+	if root == "" {
+		root = "/"
+	}
+	dirPath := utils.FixAndCleanPath(stdpath.Join(root, actualPath))
+
+	d.mu.RLock()
+	if entry, ok := d.dirInfos[dirPath]; ok && time.Since(entry.cachedAt) < linkCacheExpiry {
+		cloned := entry.info.Clone()
+		d.mu.RUnlock()
+		return cloned, nil
+	}
+	snap, hasSnap := d.shallowDirs[dirPath]
+	if hasSnap && time.Since(snap.cachedAt) >= linkCacheExpiry {
+		hasSnap = false
+	}
+	d.mu.RUnlock()
+
+	if !hasSnap && strings.TrimSpace(d.APIURL) != "" {
+		pageSize := d.PageSize
+		if pageSize <= 0 || pageSize > maxPageSize {
+			pageSize = maxPageSize
+		}
+		resp, err := d.listPage(ctx, apiPath(dirPath), 1, pageSize)
+		if err != nil {
+			if errs.IsObjectNotFound(err) {
+				return nil, err
+			}
+		} else {
+			pageObjs := make([]model.Obj, 0, len(resp.Data))
+			for _, item := range resp.Data {
+				pageObjs = append(pageObjs, toObj(item.Attributes))
+			}
+			snap = d.recordShallowDir(dirPath, pageObjs, false)
+		}
+	}
+
+	info := &driver.DirInfo{
+		SourceNote: d.effectiveSourceNote(),
+		Cover:      snap.coverName,
+	}
+	if snap.readmePath != "" {
+		if readmeText, err := d.fetchReadme(ctx, snap.readmePath); err == nil && readmeText != "" {
+			info.Readme = readmeText
+			info.ArchivePasswords = parseReadmePasswords(readmeText)
+		}
+	}
+
+	d.mu.Lock()
+	if d.dirInfos == nil {
+		d.dirInfos = make(map[string]cachedDirInfoEntry)
+	}
+	d.dirInfos[dirPath] = cachedDirInfoEntry{
+		info:     info.Clone(),
+		cachedAt: time.Now(),
+	}
+	d.mu.Unlock()
+
+	if info.IsEmpty() {
+		return nil, nil
+	}
+	return info, nil
+}
+
+func (d *GalGames) fetchReadme(ctx context.Context, readmePath string) (string, error) {
+	link, err := d.Link(ctx, &model.Object{
+		Path: readmePath,
+		Name: stdpath.Base(readmePath),
+	}, model.LinkArgs{})
+	if err != nil || link == nil || link.URL == "" {
+		return "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, link.URL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", base.UserAgent)
+	client := *base.APIClientFor(d)
+	client.Timeout = base.DefaultTimeout
+	res, err := client.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("gal.games readme status %d", res.StatusCode)
+	}
+	raw, err := io.ReadAll(io.LimitReader(res.Body, maxReadmeBytes))
+	if err != nil {
+		return "", err
+	}
+	if !utf8.Valid(raw) {
+		return "", nil
+	}
+	return strings.TrimSpace(string(raw)), nil
+}
+
+func parseReadmePasswords(content string) []string {
+	matches := readmePasswordPattern.FindAllStringSubmatch(content, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	var out []string
+	seen := make(map[string]struct{}, len(matches))
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		candidate := strings.TrimSpace(m[1])
+		candidate = strings.Trim(candidate, "`*\"' ")
+		if candidate == "" || candidate == "无" || strings.EqualFold(candidate, "none") {
+			continue
+		}
+		if _, ok := seen[candidate]; ok {
+			continue
+		}
+		seen[candidate] = struct{}{}
+		out = append(out, candidate)
+	}
+	return out
 }
 
 func (d *GalGames) Link(ctx context.Context, file model.Obj, args model.LinkArgs) (*model.Link, error) {
@@ -207,3 +409,4 @@ func apiError(status int, body []byte) error {
 }
 
 var _ driver.Driver = (*GalGames)(nil)
+var _ driver.DirInfoProvider = (*GalGames)(nil)

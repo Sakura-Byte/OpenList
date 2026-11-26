@@ -78,6 +78,9 @@ type FsListResp struct {
 	Total              int64             `json:"total"`
 	Readme             string            `json:"readme"`
 	Header             string            `json:"header"`
+	SourceNote         string            `json:"source_note,omitempty"`
+	ArchivePasswords   []string          `json:"archive_passwords,omitempty"`
+	DirInfo            *driver.DirInfo   `json:"dir_info,omitempty"`
 	Write              bool              `json:"write"`
 	WriteContentBypass bool              `json:"write_content_bypass"`
 	Provider           string            `json:"provider"`
@@ -134,6 +137,7 @@ func FsList(c *gin.Context, req *ListReq, user *model.User) {
 		return
 	}
 	var reader *model.ReaderInfo
+	var dirInfo *driver.DirInfo
 	if sd, actualPath, e := op.GetStorageAndActualPath(reqPath); e == nil {
 		if rd, ok := sd.(driver.ReaderDirectory); ok {
 			reader, e = rd.DirectoryReader(c.Request.Context(), actualPath)
@@ -142,23 +146,50 @@ func FsList(c *gin.Context, req *ListReq, user *model.User) {
 				return
 			}
 		}
+		if dip, ok := sd.(driver.DirInfoProvider); ok {
+			if di, diErr := dip.DirInfo(c.Request.Context(), actualPath); diErr == nil && !di.IsEmpty() {
+				dirInfo = di
+			}
+		}
 	}
 	total, objs := pagination(objs, &req.PageReq)
 	provider := "unknown"
 	var directUploadTools []string
 	if storage, err := fs.GetStorage(reqPath, &fs.GetStoragesArgs{}); err == nil {
 		provider = storage.Config().Name
+		if pr, ok := storage.(driver.ProviderResolver); ok {
+			if _, actualPath, e := op.GetStorageAndActualPath(reqPath); e == nil {
+				if resolved := pr.ResolveProvider(c.Request.Context(), actualPath); resolved != "" {
+					provider = resolved
+				}
+			}
+		}
 		if canWriteContentAtPath {
 			directUploadTools = op.GetDirectUploadTools(storage)
 		}
+	}
+	readme := getReadme(meta, reqPath)
+	if readme == "" && (meta == nil || !meta.StopReadme) && dirInfo != nil && dirInfo.Readme != "" {
+		readme = dirInfo.Readme
+	}
+	sourceNote := getSourceNote(meta, reqPath)
+	if sourceNote == "" && dirInfo != nil && dirInfo.SourceNote != "" {
+		sourceNote = dirInfo.SourceNote
+	}
+	archivePasswords := getArchivePasswords(meta, reqPath)
+	if len(archivePasswords) == 0 && dirInfo != nil && len(dirInfo.ArchivePasswords) > 0 {
+		archivePasswords = dirInfo.ArchivePasswords
 	}
 	ip, _ := c.Request.Context().Value(conf.ClientIPKey).(string)
 	common.SuccessResp(c, FsListResp{
 		SearchAvailable:    search.Available(reqPath),
 		Content:            toObjsResp(objs, reqPath, isEncrypt(meta, reqPath), user, ip),
 		Total:              int64(total),
-		Readme:             getReadme(meta, reqPath),
+		Readme:             readme,
 		Header:             getHeader(meta, reqPath),
+		SourceNote:         sourceNote,
+		ArchivePasswords:   archivePasswords,
+		DirInfo:            dirInfo,
 		Write:              common.CanWrite(user, meta, reqPath),
 		WriteContentBypass: common.CanWriteContentBypassUserPerms(meta, reqPath),
 		Provider:           provider,
@@ -239,6 +270,20 @@ func getHeader(meta *model.Meta, path string) string {
 		return meta.Header
 	}
 	return ""
+}
+
+func getSourceNote(meta *model.Meta, path string) string {
+	if meta != nil && common.MetaCoversPath(meta.Path, path, meta.SourceSub) {
+		return meta.SourceNote
+	}
+	return ""
+}
+
+func getArchivePasswords(meta *model.Meta, path string) []string {
+	if meta != nil && len(meta.ArchivePasswords) > 0 && common.MetaCoversPath(meta.Path, path, meta.ArchivePasswordsSub) {
+		return meta.ArchivePasswords
+	}
+	return nil
 }
 
 func isEncrypt(meta *model.Meta, path string) bool {
@@ -357,6 +402,13 @@ func FsGet(c *gin.Context, req *FsGetReq, user *model.User) {
 	provider, ok := model.GetProvider(obj)
 	if !ok && err == nil {
 		provider = storage.Config().Name
+		if pr, ok := storage.(driver.ProviderResolver); ok {
+			if _, actualPath, e := op.GetStorageAndActualPath(reqPath); e == nil {
+				if resolved := pr.ResolveProvider(c.Request.Context(), actualPath); resolved != "" {
+					provider = resolved
+				}
+			}
+		}
 	}
 	if !obj.IsDir() {
 		if err != nil {
@@ -414,8 +466,11 @@ func FsGet(c *gin.Context, req *FsGetReq, user *model.User) {
 	thumb, _ := model.GetThumb(obj)
 	mountDetails, _ := model.GetStorageDetails(obj)
 	var downloadQuota *gdlimit.Quota
+	var readme, header string
 	if !obj.IsDir() {
 		downloadQuota = gdlimit.CurrentQuota(c.Request.Context(), ip, reqPath)
+		readme = getReadme(meta, reqPath)
+		header = getHeader(meta, reqPath)
 	}
 	common.SuccessResp(c, FsGetResp{
 		SearchAvailable: search.Available(reqPath),
@@ -434,8 +489,8 @@ func FsGet(c *gin.Context, req *FsGetReq, user *model.User) {
 			Reader:       model.GetReaderInfo(obj),
 		},
 		RawURL:        rawURL,
-		Readme:        getReadme(meta, reqPath),
-		Header:        getHeader(meta, reqPath),
+		Readme:        readme,
+		Header:        header,
 		Provider:      provider,
 		Related:       toObjsResp(related, parentPath, isEncrypt(parentMeta, parentPath), user, ip),
 		DownloadQuota: downloadQuota,

@@ -101,6 +101,63 @@ func (d *Alias) DirectoryReader(ctx context.Context, actualPath string) (*model.
 	return rd.DirectoryReader(nextCtx, backingActualPath)
 }
 
+func (d *Alias) DirInfo(ctx context.Context, actualPath string) (*driver.DirInfo, error) {
+	actualPath = utils.FixAndCleanPath(actualPath)
+	rootOrder, _ := d.snapshotRoots()
+	if len(rootOrder) > 1 && actualPath == "/" {
+		return nil, nil
+	}
+	nextCtx, ok := enterAliasHop(ctx, d.GetStorage().MountPath)
+	if !ok {
+		return nil, nil
+	}
+	backingPath, err := d.ResolveBackingPath(nextCtx, actualPath)
+	if err != nil {
+		return nil, err
+	}
+	storage, backingActualPath, err := op.GetStorageAndActualPath(backingPath)
+	if err != nil {
+		return nil, err
+	}
+	if storage == d || hasVisitedAlias(nextCtx, storage.GetStorage().MountPath) {
+		return nil, nil
+	}
+	dip, ok := storage.(driver.DirInfoProvider)
+	if !ok {
+		return nil, nil
+	}
+	return dip.DirInfo(nextCtx, backingActualPath)
+}
+
+func (d *Alias) ResolveProvider(ctx context.Context, actualPath string) string {
+	if !d.ProviderPassThrough {
+		return ""
+	}
+	actualPath = utils.FixAndCleanPath(actualPath)
+	rootOrder, _ := d.snapshotRoots()
+	if len(rootOrder) > 1 && actualPath == "/" {
+		return ""
+	}
+	nextCtx, ok := enterAliasHop(ctx, d.GetStorage().MountPath)
+	if !ok {
+		return ""
+	}
+	backingPath, err := d.ResolveBackingPath(nextCtx, actualPath)
+	if err != nil {
+		return ""
+	}
+	storage, backingActualPath, err := op.GetStorageAndActualPath(backingPath)
+	if err != nil || storage == d || hasVisitedAlias(nextCtx, storage.GetStorage().MountPath) {
+		return ""
+	}
+	if pr, ok := storage.(driver.ProviderResolver); ok {
+		if resolved := pr.ResolveProvider(nextCtx, backingActualPath); resolved != "" {
+			return resolved
+		}
+	}
+	return storage.Config().Name
+}
+
 func (d *Alias) ResolveSEO(ctx context.Context, relPath string) (driver.SEOMeta, error) {
 	relPath = utils.FixAndCleanPath(relPath)
 	rootOrder, _ := d.snapshotRoots()
@@ -157,4 +214,6 @@ func (d *Alias) ResolveSEO(ctx context.Context, relPath string) (driver.SEOMeta,
 
 var _ driver.AliasTargetProvider = (*Alias)(nil)
 var _ driver.ReaderDirectory = (*Alias)(nil)
+var _ driver.DirInfoProvider = (*Alias)(nil)
+var _ driver.ProviderResolver = (*Alias)(nil)
 var _ driver.SEOResolver = (*Alias)(nil)

@@ -10,16 +10,29 @@ const (
 
 const (
 	// site
-	VERSION      = "version"
-	SiteTitle    = "site_title"
-	Announcement = "announcement"
-	AllowIndexed = "allow_indexed"
-	AllowMounted = "allow_mounted"
-	RobotsTxt    = "robots_txt"
+	VERSION              = "version"
+	SiteTitle            = "site_title"
+	SiteDescription      = "site_description"
+	SiteLaunchAt         = "site_launch_at"
+	Announcement         = "announcement"
+	AllowIndexed         = "allow_indexed"
+	AllowMounted         = "allow_mounted"
+	RobotsTxt            = "robots_txt"
+	SubdirSponsorEnabled = "subdir_sponsor_enabled"
+	SubdirSponsorTitle   = "subdir_sponsor_title"
+	SubdirSponsorDesc    = "subdir_sponsor_desc"
+	SubdirSponsorCTAText = "subdir_sponsor_cta_text"
+	SubdirSponsorCTAUrl  = "subdir_sponsor_cta_url"
 
 	Logo                           = "logo" // multi-lines text, L1: light, EOL: dark
 	Favicon                        = "favicon"
 	MainColor                      = "main_color"
+	AppearanceWallpaper            = "appearance_wallpaper"
+	AppearanceSurfaceMode          = "appearance_surface_mode"
+	AppearanceBlurPx               = "appearance_blur_px"
+	FooterShowUptime               = "footer_show_uptime"
+	FooterShowPerf                 = "footer_show_perf"
+	FooterLinks                    = "footer_links"
 	HideStorageDetails             = "hide_storage_details"
 	HideStorageDetailsInManagePage = "hide_storage_details_in_manage_page"
 

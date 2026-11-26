@@ -349,15 +349,24 @@ func TestHiddenPathsLookMissing(t *testing.T) {
 		f.saveMeta(t, model.Meta{Path: "/hidden-path-tests/changing", Hide: ".+"})
 		f.missing(t, "/api/fs/get", "", body)
 	})
-	t.Run("hide inheritance remains controlled by existing metadata", func(t *testing.T) {
+	t.Run("hide inheritance is never shadowed by child metadata", func(t *testing.T) {
 		f.writeFile(t, "inherit/sub/item.txt")
 		f.saveMeta(t, model.Meta{Path: "/hidden-path-tests/inherit", Hide: ".+", HSub: false})
 		body := map[string]string{"path": "/hidden-path-tests/inherit/sub/item.txt"}
 		f.post(t, "/api/fs/get", "", body, 200)
+		// Even with HSub=false on parent, the direct child directory itself remains hidden
+		// when a child Meta row adds Readme/SourceNote on that subdirectory.
+		f.saveMeta(t, model.Meta{Path: "/hidden-path-tests/inherit/sub", Readme: "independent metadata", SourceNote: "child source"})
+		f.missing(t, "/api/fs/get", "", map[string]string{"path": "/hidden-path-tests/inherit/sub"})
+		f.post(t, "/api/fs/get", "", body, 200)
+
 		f.saveMeta(t, model.Meta{Path: "/hidden-path-tests/inherit", Hide: ".+", HSub: true})
 		f.missing(t, "/api/fs/get", "", body)
+		f.missing(t, "/api/fs/list", "", map[string]string{"path": "/hidden-path-tests/inherit/sub"})
 		f.post(t, "/api/fs/get", f.tokens["viewer"], body, 200)
-		f.saveMeta(t, model.Meta{Path: "/hidden-path-tests/inherit/sub", Readme: "independent metadata"})
+
+		// Restoring parent Hide="" restores visibility cleanly while keeping child Readme.
+		f.saveMeta(t, model.Meta{Path: "/hidden-path-tests/inherit", Hide: "", HSub: false})
 		f.post(t, "/api/fs/get", "", body, 200)
 	})
 	t.Run("non missing errors retain their server error response", func(t *testing.T) {

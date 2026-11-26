@@ -263,6 +263,9 @@ func (om *ObjMerge) InitHideReg(hides string) {
 	rs := strings.Split(hides, "\n")
 	om.regs = make([]*regexp2.Regexp, 0, len(rs))
 	for _, r := range rs {
+		if r == "" {
+			continue
+		}
 		om.regs = append(om.regs, regexp2.MustCompile(r, regexp2.None))
 	}
 }

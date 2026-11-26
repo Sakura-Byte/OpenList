@@ -49,13 +49,34 @@ func UpdateMetasGrid(metas []model.MetaGridUpdate) ([]string, error) {
 				return errors.Wrapf(err, "failed get meta %d", meta.ID)
 			}
 			paths = append(paths, old.Path, meta.Path)
-			values := map[string]interface{}{
-				"path": meta.Path, "password": meta.Password, "p_sub": meta.PSub,
-				"write": meta.Write, "w_sub": meta.WSub, "hide": meta.Hide,
-				"h_sub": meta.HSub, "readme": meta.Readme, "r_sub": meta.RSub,
-				"header": meta.Header, "header_sub": meta.HeaderSub,
+			var archivePasswords []string
+			if len(meta.ArchivePasswords) > 0 {
+				archivePasswords = meta.ArchivePasswords
 			}
-			if err := tx.Model(&old).Updates(values).Error; err != nil {
+			updated := model.Meta{
+				Path:                meta.Path,
+				Password:            meta.Password,
+				PSub:                meta.PSub,
+				Write:               meta.Write,
+				WSub:                meta.WSub,
+				Hide:                meta.Hide,
+				HSub:                meta.HSub,
+				Readme:              meta.Readme,
+				RSub:                meta.RSub,
+				StopReadme:          meta.StopReadme,
+				Header:              meta.Header,
+				HeaderSub:           meta.HeaderSub,
+				StopHeader:          meta.StopHeader,
+				SourceNote:          meta.SourceNote,
+				SourceSub:           meta.SourceSub,
+				ArchivePasswords:    archivePasswords,
+				ArchivePasswordsSub: meta.ArchivePasswordsSub,
+			}
+			if err := tx.Model(&old).Select(
+				"Path", "Password", "PSub", "Write", "WSub", "Hide", "HSub",
+				"Readme", "RSub", "StopReadme", "Header", "HeaderSub", "StopHeader",
+				"SourceNote", "SourceSub", "ArchivePasswords", "ArchivePasswordsSub",
+			).Updates(updated).Error; err != nil {
 				return errors.Wrapf(err, "failed update meta %d", meta.ID)
 			}
 		}

@@ -52,13 +52,37 @@ func CanWriteContentBypassUserPerms(meta *model.Meta, path string) bool {
 
 // IsHidden reports whether the supplied metadata hides the path from the user.
 func IsHidden(user *model.User, meta *model.Meta, reqPath string) bool {
-	if meta != nil && !user.CanSeeHides() && meta.Hide != "" &&
-		MetaCoversPath(meta.Path, path.Dir(reqPath), meta.HSub) { // the meta should apply to the parent of current path
-		for hide := range strings.SplitSeq(meta.Hide, "\n") {
-			re := regexp2.MustCompile(hide, regexp2.None)
-			if isMatch, _ := re.MatchString(path.Base(reqPath)); isMatch {
+	if meta == nil || user.CanSeeHides() {
+		return false
+	}
+	cleanReq := utils.FixAndCleanPath(reqPath)
+	parentDir := path.Dir(cleanReq)
+	baseName := path.Base(cleanReq)
+	if len(meta.HideRules) > 0 {
+		for _, rule := range meta.HideRules {
+			if rule.Hide == "" || !MetaCoversPath(rule.Path, parentDir, rule.HSub) {
+				continue
+			}
+			if matchHidePatterns(rule.Hide, baseName) {
 				return true
 			}
+		}
+		return false
+	}
+	if meta.Hide != "" && MetaCoversPath(meta.Path, parentDir, meta.HSub) {
+		return matchHidePatterns(meta.Hide, baseName)
+	}
+	return false
+}
+
+func matchHidePatterns(hide, name string) bool {
+	for pattern := range strings.SplitSeq(hide, "\n") {
+		if pattern == "" {
+			continue
+		}
+		re := regexp2.MustCompile(pattern, regexp2.None)
+		if isMatch, _ := re.MatchString(name); isMatch {
+			return true
 		}
 	}
 	return false

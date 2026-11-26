@@ -110,6 +110,8 @@ func Init(e *gin.Engine) {
 	// no need auth
 	public := api.Group("/public")
 	public.Any("/settings", handles.PublicSettings)
+	public.GET("/notices", handles.PublicNotices)
+	public.GET("/promotions", handles.PublicPromotions)
 	public.Any("/offline_download_tools", handles.OfflineDownloadTools)
 	public.Any("/archive_extensions", handles.ArchiveExtensions)
 	public.Any("/init_status", handles.InitStatus)
@@ -136,6 +138,20 @@ func admin(g *gin.RouterGroup) {
 	meta.POST("/update", handles.UpdateMeta)
 	meta.POST("/update_grid", handles.UpdateMetasGrid)
 	meta.POST("/delete", handles.DeleteMeta)
+
+	notice := g.Group("/notice")
+	notice.GET("/list", handles.ListNotices)
+	notice.GET("/get", handles.GetNotice)
+	notice.POST("/create", handles.CreateNotice)
+	notice.POST("/update", handles.UpdateNotice)
+	notice.POST("/delete", handles.DeleteNotice)
+
+	promotion := g.Group("/promotion")
+	promotion.GET("/list", handles.ListPromotions)
+	promotion.GET("/get", handles.GetPromotion)
+	promotion.POST("/create", handles.CreatePromotion)
+	promotion.POST("/update", handles.UpdatePromotion)
+	promotion.POST("/delete", handles.DeletePromotion)
 
 	user := g.Group("/user")
 	user.GET("/list", handles.ListUsers)

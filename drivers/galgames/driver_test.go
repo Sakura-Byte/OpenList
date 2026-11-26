@@ -149,3 +149,63 @@ func TestAPIPath(t *testing.T) {
 		}
 	}
 }
+
+func TestDirInfoShallowCacheAndReadmeExtraction(t *testing.T) {
+	var listHits, dlHits, readmeHits atomic.Int64
+	var srv *httptest.Server
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/files", func(w http.ResponseWriter, r *http.Request) {
+		listHits.Add(1)
+		w.Header().Set("Content-Type", "application/vnd.api+json")
+		switch r.URL.Query().Get("path") {
+		case "work":
+			fmt.Fprint(w, `{"data":[{"type":"files","id":"10","attributes":{"id":10,"name":"README.md","path":"work/README.md","kind":"file","size":120}},{"type":"files","id":"11","attributes":{"id":11,"name":"cover.webp","path":"work/cover.webp","kind":"file","size":4096}},{"type":"files","id":"12","attributes":{"id":12,"name":"game.7z","path":"work/game.7z","kind":"file","size":99999}}],"meta":{"page":1,"pageSize":200,"total":3,"hasNext":false}}`)
+		default:
+			fmt.Fprint(w, `{"data":[],"meta":{"page":1,"pageSize":200,"total":0,"hasNext":false}}`)
+		}
+	})
+	mux.HandleFunc("/v1/files/download", func(w http.ResponseWriter, r *http.Request) {
+		dlHits.Add(1)
+		if r.URL.Query().Get("path") == "work/README.md" {
+			http.Redirect(w, r, srv.URL+"/raw/readme.md", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/raw/readme.md", func(w http.ResponseWriter, r *http.Request) {
+		readmeHits.Add(1)
+		fmt.Fprint(w, "# 夏空カナタ\n\n解压密码：gal.example\n游戏介绍正文")
+	})
+	srv = httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	d := newTestDriver(srv, "/", 200)
+	ctx := context.Background()
+
+	objs, err := d.List(ctx, &model.Object{Path: "/work", IsFolder: true}, model.ListArgs{})
+	if err != nil || len(objs) != 3 {
+		t.Fatalf("List(/work): objs=%d err=%v", len(objs), err)
+	}
+	if dlHits.Load() != 0 {
+		t.Fatalf("List should not hit download endpoint, got %d", dlHits.Load())
+	}
+
+	info, err := d.DirInfo(ctx, "/work")
+	if err != nil || info == nil {
+		t.Fatalf("DirInfo(/work): info=%+v err=%v", info, err)
+	}
+	if listHits.Load() != 1 {
+		t.Errorf("expected 1 list hit, got %d", listHits.Load())
+	}
+	if info.Cover != "cover.webp" || info.SourceNote == "" {
+		t.Errorf("unexpected DirInfo cover/source: %+v", info)
+	}
+	if len(info.ArchivePasswords) != 1 || info.ArchivePasswords[0] != "gal.example" {
+		t.Errorf("unexpected ArchivePasswords: %+v", info.ArchivePasswords)
+	}
+
+	_, err = d.DirInfo(ctx, "/work")
+	if err != nil || dlHits.Load() != 1 || readmeHits.Load() != 1 {
+		t.Errorf("expected cached DirInfo without extra hits: dl=%d readme=%d err=%v", dlHits.Load(), readmeHits.Load(), err)
+	}
+}

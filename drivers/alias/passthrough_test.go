@@ -25,9 +25,10 @@ var (
 )
 
 type passthroughFakeData struct {
-	get    map[string]model.Obj
-	reader map[string]*model.ReaderInfo
-	seo    map[string]driver.SEOMeta
+	get     map[string]model.Obj
+	reader  map[string]*model.ReaderInfo
+	dirInfo map[string]*driver.DirInfo
+	seo     map[string]driver.SEOMeta
 }
 
 type passthroughFakeDriver struct {
@@ -89,6 +90,15 @@ func (d *passthroughFakeDriver) DirectoryReader(ctx context.Context, actualPath 
 	return nil, errs.ObjectNotFound
 }
 
+func (d *passthroughFakeDriver) DirInfo(ctx context.Context, actualPath string) (*driver.DirInfo, error) {
+	if d.data.dirInfo != nil {
+		if info, ok := d.data.dirInfo[actualPath]; ok {
+			return info.Clone(), nil
+		}
+	}
+	return nil, nil
+}
+
 func (d *passthroughFakeDriver) ResolveSEO(ctx context.Context, relPath string) (driver.SEOMeta, error) {
 	if meta, ok := d.data.seo[relPath]; ok {
 		return meta, nil
@@ -98,6 +108,7 @@ func (d *passthroughFakeDriver) ResolveSEO(ctx context.Context, relPath string) 
 
 var _ driver.Driver = (*passthroughFakeDriver)(nil)
 var _ driver.ReaderDirectory = (*passthroughFakeDriver)(nil)
+var _ driver.DirInfoProvider = (*passthroughFakeDriver)(nil)
 var _ driver.SEOResolver = (*passthroughFakeDriver)(nil)
 
 func ensurePassthroughTestEnv(t *testing.T) {
@@ -327,4 +338,53 @@ func TestAliasResolveSEOPassthrough(t *testing.T) {
 	meta, err = aliasA.ResolveSEO(context.Background(), "/loop")
 	require.NoError(t, err)
 	require.True(t, meta.NotFound)
+}
+
+func TestAliasDirInfoAndProviderResolverPassthrough(t *testing.T) {
+	ensurePassthroughTestEnv(t)
+	seq := atomic.AddUint64(&passthroughSeq, 1)
+
+	galMount := fmt.Sprintf("/pt-gal-%d", seq)
+	createPassthroughBackend(t, galMount, &passthroughFakeData{
+		get: map[string]model.Obj{
+			"/ADV/Work1": newFakeDir("/ADV/Work1", 0),
+		},
+		dirInfo: map[string]*driver.DirInfo{
+			"/ADV/Work1": {
+				SourceNote:       "gal source",
+				ArchivePasswords: []string{"pw1"},
+				Cover:            "cover.png",
+			},
+		},
+	})
+
+	addition, err := json.Marshal(Addition{
+		Paths:               "Gal:" + galMount + "/ADV",
+		ProviderPassThrough: true,
+	})
+	require.NoError(t, err)
+	aliasMount := fmt.Sprintf("/pt-gal-alias-%d", seq)
+	id, err := op.CreateStorage(context.Background(), model.Storage{
+		Driver:    "Alias",
+		MountPath: aliasMount,
+		Addition:  string(addition),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = op.DeleteStorageById(context.Background(), id) })
+
+	s, _, err := op.GetStorageAndActualPath(aliasMount)
+	require.NoError(t, err)
+	al := s.(*Alias)
+
+	di, err := al.DirInfo(context.Background(), "/Work1")
+	require.NoError(t, err)
+	require.Equal(t, &driver.DirInfo{
+		SourceNote:       "gal source",
+		ArchivePasswords: []string{"pw1"},
+		Cover:            "cover.png",
+	}, di)
+	require.Equal(t, passthroughFakeDriverName, al.ResolveProvider(context.Background(), "/Work1"))
+
+	al.ProviderPassThrough = false
+	require.Empty(t, al.ResolveProvider(context.Background(), "/Work1"))
 }

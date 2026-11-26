@@ -334,7 +334,8 @@ func TestSEOHiddenPasswordDisabledGuestAndSubpath(t *testing.T) {
 		}, nil
 	}
 
-	require.NoError(t, op.CreateMeta(&model.Meta{Path: "/jm", Hide: "^hidden$", HSub: true, Password: "pw", PSub: true}))
+	jmMeta := &model.Meta{Path: "/jm", Hide: "^hidden$", HSub: true, Password: "pw", PSub: true}
+	require.NoError(t, op.CreateMeta(jmMeta))
 
 	// Hidden path -> 404 + noindex, ResolveSEO never called
 	rec := env.do(http.MethodGet, "/jm/hidden")
@@ -352,15 +353,29 @@ func TestSEOHiddenPasswordDisabledGuestAndSubpath(t *testing.T) {
 	require.NotContains(t, rec.Body.String(), "Secret Description")
 	require.False(t, called)
 
-	// URL subpath prefix + guest.BasePath
+	// Child metadata with empty Password/Hide must NOT shadow parent Hide or PSub password!
+	require.NoError(t, op.CreateMeta(&model.Meta{Path: "/jm/hidden", Readme: "child readme"}))
+	rec = env.do(http.MethodGet, "/jm/hidden")
+	require.Equal(t, http.StatusNotFound, rec.Code)
+	require.False(t, called)
+
+	require.NoError(t, op.CreateMeta(&model.Meta{Path: "/jm/open", Readme: "open note"}))
+	require.NoError(t, op.CreateMeta(&model.Meta{Path: "/jm/work", Readme: "work note"}))
+	rec = env.do(http.MethodGet, "/jm/open")
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Equal(t, "noindex", rec.Header().Get("X-Robots-Tag"))
+	require.False(t, called)
+
+	// URL subpath prefix + guest.BasePath once parent password restriction is lifted
+	jmMeta.Password = ""
+	jmMeta.PSub = false
+	require.NoError(t, op.UpdateMeta(jmMeta))
 	conf.URL = &url.URL{Path: "/sub"}
 	env.guest.BasePath = "/jm"
 	require.NoError(t, op.UpdateUser(env.guest))
 	env.jm.resolveFn = func(ctx context.Context, relPath string) (driver.SEOMeta, error) {
 		return driver.SEOMeta{CanonicalRelPath: "/work", Title: "Public Work"}, nil
 	}
-	require.NoError(t, op.CreateMeta(&model.Meta{Path: "/jm/open", Password: "", Hide: ""}))
-	require.NoError(t, op.CreateMeta(&model.Meta{Path: "/jm/work", Password: "", Hide: ""}))
 	rec = env.do(http.MethodGet, "/sub/open")
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Contains(t, rec.Body.String(), `<link rel="canonical" href="https://openlist.example/sub/work" />`)

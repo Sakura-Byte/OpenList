@@ -151,6 +151,9 @@ func (cm *CacheManager) ClearAll() {
 	cm.userCache.Clear()
 	cm.settingCache.Clear()
 	cm.detailCache.Clear()
+	invalidateAllMetaCache()
+	invalidateNoticeCache()
+	invalidatePromotionCache()
 }
 
 type directoryCache struct {
