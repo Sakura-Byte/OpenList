@@ -23,10 +23,11 @@ type detailWithIndex struct {
 }
 
 func (d *Alias) listRoot(ctx context.Context, withDetails, refresh bool) []model.Obj {
+	rootOrder, pathMap := d.snapshotRoots()
 	var objs []model.Obj
-	detailsChan := make(chan detailWithIndex, len(d.pathMap))
+	detailsChan := make(chan detailWithIndex, len(pathMap))
 	workerCount := 0
-	for _, k := range d.rootOrder {
+	for _, k := range rootOrder {
 		obj := &model.Object{
 			Name:     k,
 			Path:     "/" + k,
@@ -36,7 +37,7 @@ func (d *Alias) listRoot(ctx context.Context, withDetails, refresh bool) []model
 		}
 		idx := len(objs)
 		objs = append(objs, obj)
-		v := d.pathMap[k]
+		v := pathMap[k]
 		if !withDetails || len(v) != 1 {
 			continue
 		}
@@ -85,15 +86,16 @@ func getPair(path string) (string, string) {
 }
 
 func (d *Alias) getRootsAndPath(path string) (roots []string, sub string) {
-	if len(d.rootOrder) == 1 {
-		return d.pathMap[d.rootOrder[0]], path
+	rootOrder, pathMap := d.snapshotRoots()
+	if len(rootOrder) == 1 {
+		return pathMap[rootOrder[0]], path
 	}
 	path = strings.TrimPrefix(path, "/")
 	before, after, ok := strings.Cut(path, "/")
 	if !ok {
-		return d.pathMap[path], ""
+		return pathMap[path], ""
 	}
-	return d.pathMap[before], after
+	return pathMap[before], after
 }
 
 func (d *Alias) link(ctx context.Context, reqPath string, args model.LinkArgs) (*model.Link, model.Obj, error) {

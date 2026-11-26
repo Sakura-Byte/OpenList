@@ -4,9 +4,9 @@ import (
 	"context"
 	"fmt"
 	"path"
+	"sync"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
-	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
@@ -14,10 +14,27 @@ import (
 	log "github.com/sirupsen/logrus"
 )
 
-var instance searcher.Searcher = nil
+var (
+	instance   searcher.Searcher = nil
+	instanceMu sync.RWMutex
+)
+
+func currentInstance() searcher.Searcher {
+	instanceMu.RLock()
+	defer instanceMu.RUnlock()
+	return instance
+}
+
+func setInstance(s searcher.Searcher) {
+	instanceMu.Lock()
+	defer instanceMu.Unlock()
+	instance = s
+}
 
 // Init or reset index
 func Init(mode string) error {
+	instanceMu.Lock()
+	defer instanceMu.Unlock()
 	if instance != nil {
 		// unchanged, do nothing
 		if instance.Config().Name == mode {
@@ -56,7 +73,8 @@ func Search(ctx context.Context, req model.SearchReq) ([]model.SearchNode, int64
 const searchBatchSize = 1000
 
 func searchIndexedFiltered(ctx context.Context, req model.SearchReq, filter searcher.Filter) ([]model.SearchNode, int64, error) {
-	if filteredSearcher, ok := instance.(searcher.FilteredSearcher); ok {
+	inst := currentInstance()
+	if filteredSearcher, ok := inst.(searcher.FilteredSearcher); ok {
 		return filteredSearcher.SearchFiltered(ctx, req, filter)
 	}
 
@@ -71,7 +89,7 @@ func searchIndexedFiltered(ctx context.Context, req model.SearchReq, filter sear
 		processedTotal int64
 	)
 	for {
-		nodes, total, err := instance.Search(ctx, batchReq)
+		nodes, total, err := inst.Search(ctx, batchReq)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -94,15 +112,14 @@ func searchIndexedFiltered(ctx context.Context, req model.SearchReq, filter sear
 }
 
 func Index(ctx context.Context, parent string, obj model.Obj) error {
-	if instance == nil {
+	inst := currentInstance()
+	if inst == nil {
 		return errs.SearchNotAvailable
 	}
-	if storage, _, err := op.GetStorageAndActualPath(parent); err == nil {
-		if _, direct := storage.(driver.CachedSearcher); direct {
-			return nil
-		}
+	if isCachedSearcherPath(path.Join(parent, obj.GetName())) {
+		return nil
 	}
-	return instance.Index(ctx, model.SearchNode{
+	return inst.Index(ctx, model.SearchNode{
 		Parent: parent,
 		Name:   obj.GetName(),
 		IsDir:  obj.IsDir(),
@@ -116,18 +133,18 @@ type ObjWithParent struct {
 }
 
 func BatchIndex(ctx context.Context, objs []ObjWithParent) error {
-	if instance == nil {
+	inst := currentInstance()
+	if inst == nil {
 		return errs.SearchNotAvailable
 	}
 	if len(objs) == 0 {
 		return nil
 	}
+	allStorages := op.GetAllStorages()
 	var searchNodes []model.SearchNode
 	for i := range objs {
-		if storage, _, err := op.GetStorageAndActualPath(path.Join(objs[i].Parent, objs[i].GetName())); err == nil {
-			if _, direct := storage.(driver.CachedSearcher); direct {
-				continue
-			}
+		if isPathBackedExclusively(path.Join(objs[i].Parent, objs[i].GetName()), allStorages, isCachedSearcherDriver) {
+			continue
 		}
 		searchNodes = append(searchNodes, model.SearchNode{
 			Parent: objs[i].Parent,
@@ -136,7 +153,10 @@ func BatchIndex(ctx context.Context, objs []ObjWithParent) error {
 			Size:   objs[i].GetSize(),
 		})
 	}
-	return instance.BatchIndex(ctx, searchNodes)
+	if len(searchNodes) == 0 {
+		return nil
+	}
+	return inst.BatchIndex(ctx, searchNodes)
 }
 
 func init() {

@@ -204,11 +204,11 @@ func admin(g *gin.RouterGroup) {
 	ms.POST("/send", message.HttpInstance.SendHandle)
 
 	index := g.Group("/index")
-	index.POST("/build", middlewares.SearchIndex, handles.BuildIndex)
-	index.POST("/update", middlewares.SearchIndex, handles.UpdateIndex)
-	index.POST("/stop", middlewares.SearchIndex, handles.StopIndex)
-	index.POST("/clear", middlewares.SearchIndex, handles.ClearIndex)
-	index.GET("/progress", middlewares.SearchIndex, handles.GetProgress)
+	index.POST("/build", middlewares.SearchIndexEnabled, handles.BuildIndex)
+	index.POST("/update", middlewares.SearchIndexEnabled, handles.UpdateIndex)
+	index.POST("/stop", middlewares.SearchIndexEnabled, handles.StopIndex)
+	index.POST("/clear", middlewares.SearchIndexEnabled, handles.ClearIndex)
+	index.GET("/progress", middlewares.SearchIndexEnabled, handles.GetProgress)
 
 	scan := g.Group("/scan")
 	scan.POST("/start", handles.StartManualScan)
@@ -220,6 +220,7 @@ func admin(g *gin.RouterGroup) {
 }
 
 func fsAndShare(g *gin.RouterGroup) {
+	g.Use(middlewares.CrawlerTraversal)
 	g.Any("/list", middlewares.UserRateLimit(ratelimit.RequestKindList), handles.FsListSplit)
 	g.Any("/get", middlewares.UserRateLimit(ratelimit.RequestKindDownload), handles.FsGetSplit)
 	a := g.Group("/archive")
@@ -228,9 +229,9 @@ func fsAndShare(g *gin.RouterGroup) {
 }
 
 func _fs(g *gin.RouterGroup) {
-	g.Any("/search", middlewares.UserRateLimit(ratelimit.RequestKindSearch), middlewares.SearchIndex, handles.Search)
-	g.Any("/other", handles.FsOther)
-	g.Any("/dirs", handles.FsDirs)
+	g.Any("/search", middlewares.UserRateLimit(ratelimit.RequestKindSearch), middlewares.CrawlerTraversal, middlewares.SearchIndex, handles.Search)
+	g.Any("/other", middlewares.CrawlerTraversal, handles.FsOther)
+	g.Any("/dirs", middlewares.CrawlerTraversal, handles.FsDirs)
 	g.POST("/mkdir", handles.FsMkdir)
 	g.POST("/rename", handles.FsRename)
 	g.POST("/batch_rename", handles.FsBatchRename)

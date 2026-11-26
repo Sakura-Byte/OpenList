@@ -13,7 +13,11 @@ import (
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/updatesite"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
+
+var notifyCatalogChanged = updatesite.NotifyCatalogChanged
 
 func waitContext(ctx context.Context, duration time.Duration) error {
 	timer := time.NewTimer(duration)
@@ -212,6 +216,7 @@ func (d *ASMRONE) syncCatalog(ctx context.Context, full bool) error {
 	total := -1
 	newest := watermark
 	lastDate := ""
+	changed := false
 	for page := 1; ; page++ {
 		d.setPhase(map[bool]string{true: "full", false: "incremental"}[full], fmt.Sprintf("catalog page %d", page))
 		var response catalogPage
@@ -257,8 +262,12 @@ func (d *ASMRONE) syncCatalog(ctx context.Context, full bool) error {
 			}
 			batch = append(batch, w)
 		}
-		if err := d.store.upsertPage(ctx, batch, generation); err != nil {
+		pageChanged, err := d.store.upsertPage(ctx, batch, generation)
+		if err != nil {
 			return err
+		}
+		if pageChanged {
+			changed = true
 		}
 		if stop {
 			break
@@ -274,12 +283,15 @@ func (d *ASMRONE) syncCatalog(ctx context.Context, full bool) error {
 		}
 	}
 	if full {
-		if err := d.store.finishFull(ctx, generation); err != nil {
+		deactivated, err := d.store.finishFull(ctx, generation)
+		if err != nil {
 			return err
+		}
+		if deactivated {
+			changed = true
 		}
 	}
 	d.mu.Lock()
-	defer d.mu.Unlock()
 	d.state.Watermark = newest
 	d.state.LastSync = time.Now().Unix()
 	d.state.RetryAt = 0
@@ -295,11 +307,30 @@ func (d *ASMRONE) syncCatalog(ctx context.Context, full bool) error {
 	if d.state.Requested == mode {
 		d.state.Requested = ""
 	}
-	return d.store.saveState(ctx, d.state)
+	err := d.store.saveState(ctx, d.state)
+	d.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	if changed {
+		notifyCatalogChanged(d.GetStorage().MountPath, updatesite.SourceIndex, updatesite.ReasonRefresh, true, "")
+	}
+	return nil
 }
+
+var backgroundNotifyInterval = 10 * time.Minute
 
 func (d *ASMRONE) background() {
 	defer d.wg.Done()
+	dirtyTracks := false
+	var lastNotify time.Time
+	flushTracksNotify := func() {
+		if dirtyTracks && d.ctx.Err() == nil {
+			notifyCatalogChanged(d.GetStorage().MountPath, updatesite.SourceIndex, updatesite.ReasonRefresh, true, "")
+			dirtyTracks = false
+			lastNotify = time.Now()
+		}
+	}
 	for {
 		if d.ctx.Err() != nil {
 			return
@@ -328,6 +359,7 @@ func (d *ASMRONE) background() {
 		d.mu.Unlock()
 		var err error
 		if mode != "" {
+			flushTracksNotify()
 			err = d.syncCatalog(jobCtx, mode == "full")
 		} else {
 			var w cachedWork
@@ -338,6 +370,14 @@ func (d *ASMRONE) background() {
 			if err == nil {
 				d.setPhase("tracks", w.SourceID)
 				_, err = d.loadTracks(jobCtx, int64(w.ID), false, false)
+				if err == nil {
+					dirtyTracks = true
+					if lastNotify.IsZero() {
+						lastNotify = time.Now()
+					} else if time.Since(lastNotify) >= backgroundNotifyInterval {
+						flushTracksNotify()
+					}
+				}
 			}
 		}
 		cancel()
@@ -361,6 +401,9 @@ func (d *ASMRONE) background() {
 			d.mu.Unlock()
 		}
 		d.setPhase("idle", "")
+		if mode == "" && (errors.Is(err, sql.ErrNoRows) || state.Paused) {
+			flushTracksNotify()
+		}
 		if mode != "" || err == nil {
 			continue
 		}
@@ -391,6 +434,7 @@ func (d *ASMRONE) manualTasks() {
 			d.manualCurrent = ""
 			d.mu.Unlock()
 			if err == nil {
+				notifyCatalogChanged(utils.GetFullPath(d.GetStorage().MountPath, w.path()), updatesite.SourceRefresh, updatesite.ReasonRefresh, true, "")
 				continue
 			}
 		}

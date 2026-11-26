@@ -162,7 +162,8 @@ func BuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth 
 	}
 	for _, indexPath := range indexPaths {
 		currentRootPath := utils.FixAndCleanPath(indexPath)
-		walkFn := func(indexPath string, info model.Obj) error {
+		var walkFn func(indexPath string, info model.Obj) error
+		walkFn = func(indexPath string, info model.Obj) error {
 			if !running.Load() {
 				return filepath.SkipDir
 			}
@@ -171,10 +172,31 @@ func BuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth 
 					return filepath.SkipDir
 				}
 			}
-			if storage, _, err := op.GetStorageAndActualPath(indexPath); err == nil {
-				if _, direct := storage.(driver.CachedSearcher); direct {
-					return filepath.SkipDir
+			allStorages := op.GetAllStorages()
+			if isPathBackedExclusively(indexPath, allStorages, isCachedSearcherDriver) {
+				if inst := currentInstance(); inst != nil {
+					_ = inst.Del(ctx, indexPath)
 				}
+				childMounts := nestedNonCachedMounts(indexPath, allStorages, ignorePaths)
+				for _, childMount := range childMounts {
+					if maxDepth >= 0 && pathDepthDiff(currentRootPath, childMount) > maxDepth {
+						continue
+					}
+					childDepth := -1
+					if maxDepth >= 0 {
+						childDepth = maxDepth - pathDepthDiff(currentRootPath, childMount)
+					}
+					childInfo, err := fs.Get(walkCtx, childMount, &fs.GetArgs{})
+					if err != nil {
+						return err
+					}
+					if err := fs.WalkFSParallel(walkCtx, childDepth, childMount, childInfo, walkFn, conf.Conf.MaxConcurrency); err != nil {
+						return err
+					}
+				}
+				return filepath.SkipDir
+			}
+			if storage, _, err := op.GetStorageAndActualPath(indexPath); err == nil {
 				if storage.GetStorage().DisableIndex {
 					return filepath.SkipDir
 				}
@@ -200,9 +222,10 @@ func BuildIndex(ctx context.Context, indexPaths, ignorePaths []string, maxDepth 
 			if _, ok := storage.(driver.ListRer); !ok {
 				return nil
 			}
-			// Keep default WalkFS traversal when the current path has virtual storage children.
-			// This avoids skipping nested mount points.
-			if len(op.GetStorageVirtualFilesByPath(indexPath)) > 0 {
+			// Keep default WalkFS traversal when the current path has virtual storage children
+			// or Alias-backed CachedSearcher subtrees. This avoids skipping nested mount points
+			// or walking CachedSearcher subtrees through ListR.
+			if len(op.GetStorageVirtualFilesByPath(indexPath)) > 0 || hasCachedSearcherDescendant(indexPath, allStorages) {
 				return nil
 			}
 			remainingDepth := maxDepth
@@ -269,27 +292,100 @@ func pathDepthDiff(base, target string) int {
 	return strings.Count(rel, "/") + 1
 }
 
+func nestedNonCachedMounts(parentPath string, storages []driver.Driver, ignorePaths []string) []string {
+	parentPath = utils.FixAndCleanPath(parentPath)
+	seen := make(map[string]bool)
+	var candidates []string
+	for _, s := range storages {
+		if s == nil || s.GetStorage().Status != op.WORK || s.GetStorage().DisableIndex {
+			continue
+		}
+		mount := nativeMount(s)
+		if mount == parentPath || !utils.IsSubPath(parentPath, mount) {
+			continue
+		}
+		ignored := false
+		for _, avoidPath := range ignorePaths {
+			if strings.HasPrefix(mount, avoidPath) {
+				ignored = true
+				break
+			}
+		}
+		if ignored || seen[mount] {
+			continue
+		}
+		if isPathBackedExclusively(mount, storages, isCachedSearcherDriver) {
+			continue
+		}
+		seen[mount] = true
+		candidates = append(candidates, mount)
+	}
+	// Filter out mounts already covered by a shallower non-CachedSearcher child mount
+	// (unless a CachedSearcher mount separates them), so WalkFSParallel does not walk them twice.
+	var topMounts []string
+	for _, mount := range candidates {
+		covered := false
+		for _, other := range candidates {
+			if other == mount || !utils.IsSubPath(other, mount) {
+				continue
+			}
+			// Check if any CachedSearcher mount sits between other and mount
+			interveningCache := false
+			for _, s := range storages {
+				if s == nil || s.GetStorage().Status != op.WORK {
+					continue
+				}
+				sm := nativeMount(s)
+				if sm != other && sm != mount && utils.IsSubPath(other, sm) && utils.IsSubPath(sm, mount) &&
+					isPathBackedExclusively(sm, storages, isCachedSearcherDriver) {
+					interveningCache = true
+					break
+				}
+			}
+			if !interveningCache {
+				covered = true
+				break
+			}
+		}
+		if !covered {
+			topMounts = append(topMounts, mount)
+		}
+	}
+	return topMounts
+}
+
 func Del(ctx context.Context, prefix string) error {
-	return instance.Del(ctx, prefix)
+	inst := currentInstance()
+	if inst == nil {
+		return errs.SearchNotAvailable
+	}
+	return inst.Del(ctx, prefix)
 }
 
 func Clear(ctx context.Context) error {
-	return instance.Clear(ctx)
+	inst := currentInstance()
+	if inst == nil {
+		return errs.SearchNotAvailable
+	}
+	return inst.Clear(ctx)
 }
 
 func Config(ctx context.Context) searcher.Config {
-	return instance.Config()
+	inst := currentInstance()
+	if inst == nil {
+		return searcher.Config{}
+	}
+	return inst.Config()
 }
 
 func Update(ctx context.Context, parent string, objs []model.Obj) {
 	// Cache-native searches need no index writes. Other cached-tree drivers
 	// publish their snapshots through the dedicated update hook.
-	if storage, _, err := op.GetStorageAndActualPath(parent); err == nil {
-		if _, ok := storage.(driver.CachedTree); ok {
-			return
-		}
+	if isCachedTreePath(parent) || isCachedSearcherPath(parent) {
+		return
 	}
-	if instance == nil || !instance.Config().AutoUpdate || !setting.GetBool(conf.AutoUpdateIndex) || Running() {
+	inst := currentInstance()
+	if inst == nil || !inst.Config().AutoUpdate || !setting.GetBool(conf.AutoUpdateIndex) || Running() {
 		return
 	}
 	if isIgnorePath(parent) {
@@ -306,7 +402,7 @@ func Update(ctx context.Context, parent string, objs []model.Obj) {
 	}
 
 	// Use task queue for Meilisearch to avoid race conditions with async indexing
-	if msInstance, ok := instance.(interface {
+	if msInstance, ok := inst.(interface {
 		EnqueueUpdate(parent string, objs []model.Obj)
 	}); ok {
 		// Enqueue task for async processing (diff calculation happens at consumption time)
@@ -317,7 +413,7 @@ func Update(ctx context.Context, parent string, objs []model.Obj) {
 	unlock := lockUpdate(parent)
 	defer unlock()
 
-	nodes, err := instance.Get(ctx, parent)
+	nodes, err := inst.Get(ctx, parent)
 	if err != nil {
 		log.Errorf("update search index error while get nodes: %+v", err)
 		return
@@ -336,7 +432,7 @@ func Update(ctx context.Context, parent string, objs []model.Obj) {
 	for i := range nodes {
 		if toDelete.Contains(nodes[i].Name) && !op.HasStorage(path.Join(parent, nodes[i].Name)) {
 			log.Debugf("delete index: %s", path.Join(parent, nodes[i].Name))
-			err = instance.Del(ctx, path.Join(parent, nodes[i].Name))
+			err = inst.Del(ctx, path.Join(parent, nodes[i].Name))
 			if err != nil {
 				log.Errorf("update search index error while del old node: %+v", err)
 				return

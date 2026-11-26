@@ -50,3 +50,37 @@ func TestSearchFilteredKeepsDuplicateSortValuesAcrossBatches(t *testing.T) {
 		t.Fatalf("SearchFiltered() returned %d nodes, want %d", len(nodes), searchBatchSize+1)
 	}
 }
+
+func TestSearchRespectsParentScope(t *testing.T) {
+	indexMapping := blevelib.NewIndexMapping()
+	searchNodeMapping := blevelib.NewDocumentMapping()
+	searchNodeMapping.AddFieldMappingsAt("is_dir", blevelib.NewBooleanFieldMapping())
+	searchNodeMapping.AddFieldMappingsAt("parent", blevelib.NewTextFieldMapping())
+	searchNodeMapping.AddFieldMappingsAt("name", blevelib.NewKeywordFieldMapping())
+	indexMapping.AddDocumentMapping("SearchNode", searchNodeMapping)
+	index, err := blevelib.NewMemOnly(indexMapping)
+	if err != nil {
+		t.Fatalf("NewMemOnly() error = %v", err)
+	}
+	t.Cleanup(func() { _ = index.Close() })
+
+	batch := index.NewBatch()
+	batch.Index("in-base", model.SearchNode{Parent: "/base/sub", Name: "target"})
+	batch.Index("outside", model.SearchNode{Parent: "/other", Name: "target"})
+	if err := index.Batch(batch); err != nil {
+		t.Fatalf("Batch() error = %v", err)
+	}
+
+	b := &Bleve{BIndex: index}
+	nodes, total, err := b.Search(context.Background(), model.SearchReq{
+		Parent:   "/base",
+		Keywords: "target",
+		PageReq:  model.PageReq{Page: 1, PerPage: 10},
+	})
+	if err != nil {
+		t.Fatalf("Search() error = %v", err)
+	}
+	if total != 1 || len(nodes) != 1 || nodes[0].Parent != "/base/sub" {
+		t.Fatalf("Search() got total=%d nodes=%+v, want only /base/sub", total, nodes)
+	}
+}

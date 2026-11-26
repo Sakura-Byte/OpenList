@@ -17,7 +17,9 @@ func TestModifiedTracksSuccessfulCacheChanges(t *testing.T) {
 	require.False(t, initial.IsZero())
 	require.Equal(t, w.ModifiedAt, initial.UnixMilli())
 	// Re-reading an unchanged page updates sync bookkeeping, not Modified.
-	require.NoError(t, d.store.upsertPage(ctx, []work{w.work}, "next-scan"))
+	changed, err := d.store.upsertPage(ctx, []work{w.work}, "next-scan")
+	require.NoError(t, err)
+	require.False(t, changed)
 	unchanged, err := d.store.byID(ctx, int64(w.ID))
 	require.NoError(t, err)
 	require.Equal(t, initial, unchanged.modified())
@@ -25,7 +27,9 @@ func TestModifiedTracksSuccessfulCacheChanges(t *testing.T) {
 	_, err = d.store.db.Exec(`UPDATE work_changes SET modified_at=1000 WHERE work_id=?`, int64(w.ID))
 	require.NoError(t, err)
 	w.Title = "Renamed"
-	require.NoError(t, d.store.upsertPage(ctx, []work{w.work}, ""))
+	changed, err = d.store.upsertPage(ctx, []work{w.work}, "")
+	require.NoError(t, err)
+	require.True(t, changed)
 	renamed, err := d.store.byID(ctx, int64(w.ID))
 	require.NoError(t, err)
 	require.Greater(t, renamed.ModifiedAt, int64(1000))

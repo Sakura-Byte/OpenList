@@ -10,7 +10,6 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/errs"
-	"github.com/OpenListTeam/OpenList/v4/internal/fs"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/sign"
@@ -83,15 +82,55 @@ func JMComicAction(c *gin.Context) {
 // Keep driver paths relative to storage; only this authenticated handler turns
 // them into user-visible navigation paths and signed content links.
 func prepareJMReader(c *gin.Context, user *model.User, requestPath, password string, m *driver.JMReaderManifest) error {
-	d, e := fs.GetStorage(requestPath, &fs.GetStoragesArgs{})
+	topStorage, topActualPath, e := op.GetStorageAndActualPath(requestPath)
 	if e != nil {
 		return e
 	}
-	mount := d.GetStorage().MountPath
+	chain := []driver.Driver{topStorage}
+	jmStorage := topStorage
+	curActual := topActualPath
+	for depth := 0; depth < 4; depth++ {
+		resolver, ok := jmStorage.(driver.BackingPathResolver)
+		if !ok {
+			break
+		}
+		backingFull, err := resolver.ResolveBackingPath(c.Request.Context(), curActual)
+		if err != nil {
+			return err
+		}
+		nextStorage, nextActual, err := op.GetStorageAndActualPath(backingFull)
+		if err != nil {
+			return err
+		}
+		if nextStorage == jmStorage {
+			break
+		}
+		chain = append(chain, nextStorage)
+		jmStorage = nextStorage
+		curActual = nextActual
+	}
+	jmMount := utils.GetActualMountPath(jmStorage.GetStorage().MountPath)
 	base := strings.TrimRight(path.Clean("/"+user.BasePath), "/")
-	full := func(p string) string { return utils.GetFullPath(mount, p) }
-	visible := func(p string) (string, error) {
-		p = full(p)
+	full := func(p string) string {
+		rawFull := utils.GetFullPath(jmMount, p)
+		if topStorage == jmStorage {
+			return rawFull
+		}
+		mapped := rawFull
+		for i := len(chain) - 2; i >= 0; i-- {
+			pubResolver, ok := chain[i].(driver.PublicPathResolver)
+			if !ok {
+				return rawFull
+			}
+			pubPath, ok := pubResolver.ResolvePublicPath(mapped)
+			if !ok {
+				return rawFull
+			}
+			mapped = pubPath
+		}
+		return mapped
+	}
+	visibleFull := func(p string) (string, error) {
 		if base != "" && p != base && !strings.HasPrefix(p, base+"/") {
 			return "", errors.New("reader path outside user base")
 		}
@@ -112,9 +151,21 @@ func prepareJMReader(c *gin.Context, user *model.User, requestPath, password str
 	if !allowed(albumFull) {
 		return errors.New("reader work is not accessible")
 	}
-	m.AlbumPath, e = visible(m.AlbumPath)
+	m.AlbumPath, e = visibleFull(albumFull)
 	if e != nil {
 		return e
+	}
+	if m.CanonicalPath != "" {
+		canonFull := full(m.CanonicalPath)
+		if allowed(canonFull) {
+			if vis, err := visibleFull(canonFull); err == nil {
+				m.CanonicalPath = vis
+			} else {
+				m.CanonicalPath = ""
+			}
+		} else {
+			m.CanonicalPath = ""
+		}
 	}
 	chapters := make([]driver.JMReaderChapter, 0, len(m.Chapters))
 	var currentFull string
@@ -123,7 +174,7 @@ func prepareJMReader(c *gin.Context, user *model.User, requestPath, password str
 		if !allowed(p) {
 			continue
 		}
-		ch.Path, e = visible(ch.Path)
+		ch.Path, e = visibleFull(p)
 		if e != nil {
 			continue
 		}
@@ -135,10 +186,11 @@ func prepareJMReader(c *gin.Context, user *model.User, requestPath, password str
 	m.Chapters = chapters
 	tags := make([]driver.JMReaderTag, 0, len(m.TagLinks))
 	for _, tag := range m.TagLinks {
-		if !allowed(full(tag.Path)) {
+		p := full(tag.Path)
+		if !allowed(p) {
 			continue
 		}
-		tag.Path, e = visible(tag.Path)
+		tag.Path, e = visibleFull(p)
 		if e != nil {
 			continue
 		}

@@ -52,20 +52,21 @@ type JMReaderTag struct {
 	Path string `json:"path"`
 }
 type JMReaderManifest struct {
-	Source      string            `json:"source"`
-	Mode        string            `json:"mode"`
-	AlbumID     string            `json:"album_id"`
-	ChapterID   string            `json:"chapter_id,omitempty"`
-	AlbumPath   string            `json:"album_path"`
-	Title       string            `json:"title"`
-	Description string            `json:"description"`
-	Authors     []string          `json:"authors"`
-	Tags        []string          `json:"tags"`
-	TagLinks    []JMReaderTag     `json:"tag_links,omitempty"`
-	Date        string            `json:"date"`
-	Updated     int64             `json:"updated"`
-	Cover       string            `json:"cover"`
-	Chapters    []JMReaderChapter `json:"chapters"`
-	Pages       []JMReaderPage    `json:"pages"`
-	Unavailable bool              `json:"unavailable,omitempty"`
+	Source        string            `json:"source"`
+	Mode          string            `json:"mode"`
+	AlbumID       string            `json:"album_id"`
+	ChapterID     string            `json:"chapter_id,omitempty"`
+	AlbumPath     string            `json:"album_path"`
+	CanonicalPath string            `json:"canonical_path,omitempty"`
+	Title         string            `json:"title"`
+	Description   string            `json:"description"`
+	Authors       []string          `json:"authors"`
+	Tags          []string          `json:"tags"`
+	TagLinks      []JMReaderTag     `json:"tag_links,omitempty"`
+	Date          string            `json:"date"`
+	Updated       int64             `json:"updated"`
+	Cover         string            `json:"cover"`
+	Chapters      []JMReaderChapter `json:"chapters"`
+	Pages         []JMReaderPage    `json:"pages"`
+	Unavailable   bool              `json:"unavailable,omitempty"`
 }

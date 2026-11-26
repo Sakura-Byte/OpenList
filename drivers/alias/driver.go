@@ -9,6 +9,7 @@ import (
 	"net/url"
 	stdpath "path"
 	"strings"
+	"sync"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
@@ -27,9 +28,16 @@ import (
 type Alias struct {
 	model.Storage
 	Addition
+	mu        sync.RWMutex
 	rootOrder []string
 	pathMap   map[string][]string
 	root      model.Obj
+}
+
+func (d *Alias) snapshotRoots() ([]string, map[string][]string) {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.rootOrder, d.pathMap
 }
 
 func (d *Alias) Config() driver.Config {
@@ -41,6 +49,8 @@ func (d *Alias) GetAddition() driver.Additional {
 }
 
 func (d *Alias) Init(ctx context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	paths := strings.Split(d.Paths, "\n")
 	d.rootOrder = make([]string, 0, len(paths))
 	d.pathMap = make(map[string][]string)
@@ -99,6 +109,8 @@ func (d *Alias) Init(ctx context.Context) error {
 }
 
 func (d *Alias) Drop(ctx context.Context) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	d.rootOrder = nil
 	d.pathMap = nil
 	d.root = nil
@@ -106,10 +118,13 @@ func (d *Alias) Drop(ctx context.Context) error {
 }
 
 func (d *Alias) GetRoot(ctx context.Context) (model.Obj, error) {
-	if d.root == nil {
+	d.mu.RLock()
+	root := d.root
+	d.mu.RUnlock()
+	if root == nil {
 		return nil, errs.StorageNotInit
 	}
-	return d.root, nil
+	return root, nil
 }
 
 // 通过op.Get调用的话，path一定是子路径(/开头)
@@ -165,7 +180,7 @@ func (d *Alias) ResolveBackingPath(ctx context.Context, path string) (string, er
 	for _, root := range roots {
 		rawPath := stdpath.Join(root, sub)
 		storage, actualPath, err := op.PeekStorageAndActualPath(rawPath)
-		if err != nil {
+		if err != nil || storage == d || hasVisitedAlias(ctx, storage.GetStorage().MountPath) {
 			continue
 		}
 		if _, err := op.Get(ctx, storage, actualPath); err == nil {
@@ -247,17 +262,23 @@ func mergeAliasListObj(existing, incoming model.Obj) model.Obj {
 }
 
 func (d *Alias) rawPathToAliasPath(rawPath string) string {
+	mapped, _ := d.rawPathToAliasPathMatched(rawPath)
+	return mapped
+}
+
+func (d *Alias) rawPathToAliasPathMatched(rawPath string) (string, bool) {
 	rawPath = utils.FixAndCleanPath(rawPath)
 	if rawPath == "" {
-		return "/"
+		return "/", false
 	}
-	singleRoot := len(d.rootOrder) == 1
-	for _, key := range d.rootOrder {
+	rootOrder, pathMap := d.snapshotRoots()
+	singleRoot := len(rootOrder) == 1
+	for _, key := range rootOrder {
 		aliasPrefix := "/" + key
 		if singleRoot {
 			aliasPrefix = ""
 		}
-		for _, dst := range d.pathMap[key] {
+		for _, dst := range pathMap[key] {
 			dst = utils.FixAndCleanPath(dst)
 			if !utils.PathEqual(rawPath, dst) && !strings.HasPrefix(rawPath, utils.PathAddSeparatorSuffix(dst)) {
 				continue
@@ -265,31 +286,38 @@ func (d *Alias) rawPathToAliasPath(rawPath string) string {
 			rel := strings.TrimPrefix(rawPath, dst)
 			if rel == "" {
 				if aliasPrefix == "" {
-					return "/"
+					return "/", true
 				}
-				return aliasPrefix
+				return aliasPrefix, true
 			}
 			mapped := stdpath.Join(aliasPrefix, rel)
 			if mapped == "" {
-				return "/"
+				return "/", true
 			}
-			return mapped
+			return mapped, true
 		}
 	}
-	return rawPath
+	return rawPath, false
 }
 
 func (d *Alias) ResolvePublicPath(rawPath string) (string, bool) {
 	rawPath = utils.FixAndCleanPath(rawPath)
-	relPath := d.rawPathToAliasPath(rawPath)
-	if relPath == rawPath {
+	relPath, ok := d.rawPathToAliasPathMatched(rawPath)
+	if !ok {
 		return "", false
 	}
 	mountPath := utils.GetActualMountPath(d.GetStorage().MountPath)
 	if relPath == "/" {
+		if mountPath == rawPath {
+			return "", false
+		}
 		return mountPath, true
 	}
-	return utils.FixAndCleanPath(stdpath.Join(mountPath, relPath)), true
+	pubPath := utils.FixAndCleanPath(stdpath.Join(mountPath, relPath))
+	if pubPath == rawPath {
+		return "", false
+	}
+	return pubPath, true
 }
 
 func (d *Alias) ListR(ctx context.Context, dir model.Obj, args model.ListArgs, maxDepth int, callback driver.ListRCallback) error {
@@ -300,10 +328,11 @@ func (d *Alias) ListR(ctx context.Context, dir model.Obj, args model.ListArgs, m
 	if path == "" {
 		path = "/"
 	}
-	if utils.PathEqual(path, "/") && len(d.rootOrder) > 1 {
+	rootOrder, pathMap := d.snapshotRoots()
+	if utils.PathEqual(path, "/") && len(rootOrder) > 1 {
 		// Multi-root: emit virtual root keys first, then recurse each key.
-		rootEntries := make([]model.Obj, 0, len(d.rootOrder))
-		for _, k := range d.rootOrder {
+		rootEntries := make([]model.Obj, 0, len(rootOrder))
+		for _, k := range rootOrder {
 			rootEntries = append(rootEntries, &model.Object{
 				Name:     k,
 				IsFolder: true,
@@ -322,8 +351,8 @@ func (d *Alias) ListR(ctx context.Context, dir model.Obj, args model.ListArgs, m
 		if maxDepth > 0 {
 			nextDepth = maxDepth - 1
 		}
-		for _, k := range d.rootOrder {
-			dsts := d.pathMap[k]
+		for _, k := range rootOrder {
+			dsts := pathMap[k]
 			if err := d.listRForDsts(ctx, dsts, "/"+k, "", args, nextDepth, callback); err != nil {
 				if errors.Is(err, context.Canceled) || utils.IsCanceled(ctx) {
 					return err
@@ -338,7 +367,7 @@ func (d *Alias) ListR(ctx context.Context, dir model.Obj, args model.ListArgs, m
 		return errs.ObjectNotFound
 	}
 	aliasPrefix := ""
-	if len(d.rootOrder) > 1 {
+	if len(rootOrder) > 1 {
 		trimmed := strings.TrimPrefix(path, "/")
 		root, _, _ := strings.Cut(trimmed, "/")
 		if root == "" {
@@ -357,9 +386,10 @@ func (d *Alias) ListRForUpdateSite(ctx context.Context, dir model.Obj, args mode
 	if path == "" {
 		path = "/"
 	}
-	if utils.PathEqual(path, "/") && len(d.rootOrder) > 1 {
-		rootEntries := make([]driver.UpdateSiteEntry, 0, len(d.rootOrder))
-		for _, k := range d.rootOrder {
+	rootOrder, pathMap := d.snapshotRoots()
+	if utils.PathEqual(path, "/") && len(rootOrder) > 1 {
+		rootEntries := make([]driver.UpdateSiteEntry, 0, len(rootOrder))
+		for _, k := range rootOrder {
 			rootEntries = append(rootEntries, driver.UpdateSiteEntry{
 				VisiblePath: "/" + k,
 				ParentPath:  "/",
@@ -385,8 +415,8 @@ func (d *Alias) ListRForUpdateSite(ctx context.Context, dir model.Obj, args mode
 		if maxDepth > 0 {
 			nextDepth = maxDepth - 1
 		}
-		for _, k := range d.rootOrder {
-			if err := d.listRForUpdateSiteDsts(ctx, d.pathMap[k], "/"+k, "", args, nextDepth, callback); err != nil {
+		for _, k := range rootOrder {
+			if err := d.listRForUpdateSiteDsts(ctx, pathMap[k], "/"+k, "", args, nextDepth, callback); err != nil {
 				if errors.Is(err, context.Canceled) || utils.IsCanceled(ctx) {
 					return err
 				}
@@ -400,7 +430,7 @@ func (d *Alias) ListRForUpdateSite(ctx context.Context, dir model.Obj, args mode
 		return errs.ObjectNotFound
 	}
 	aliasPrefix := ""
-	if len(d.rootOrder) > 1 {
+	if len(rootOrder) > 1 {
 		trimmed := strings.TrimPrefix(path, "/")
 		root, _, _ := strings.Cut(trimmed, "/")
 		if root == "" {
@@ -827,10 +857,11 @@ func (d *Alias) GetDetails(ctx context.Context) (*model.StorageDetails, error) {
 	if !d.DetailsPassThrough {
 		return nil, errs.NotImplement
 	}
-	if len(d.rootOrder) != 1 {
+	rootOrder, pathMap := d.snapshotRoots()
+	if len(rootOrder) != 1 {
 		return nil, errs.NotImplement
 	}
-	backends := d.pathMap[d.rootOrder[0]]
+	backends := pathMap[rootOrder[0]]
 	var storage driver.Driver
 	for _, backend := range backends {
 		s, err := fs.GetStorage(backend, &fs.GetStoragesArgs{})

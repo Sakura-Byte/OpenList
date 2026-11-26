@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http/httptest"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
 	"github.com/OpenListTeam/OpenList/v4/internal/model"
 	"github.com/OpenListTeam/OpenList/v4/internal/op"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/require"
 	"gorm.io/driver/sqlite"
@@ -101,4 +103,112 @@ func TestObjectResponseAdvertisesReaderWithoutNameInference(t *testing.T) {
 	require.Equal(t, info, resp[0].Reader)
 	require.Nil(t, resp[1].Reader)
 	require.False(t, strings.Contains(resp[0].Name, "JM"))
+}
+
+type readerAliasFixture struct {
+	model.Storage
+	driver.RootPath
+	rawMount   string
+	aliasMount string
+	onlySub    string
+}
+
+func (d *readerAliasFixture) Config() driver.Config {
+	return driver.Config{Name: "JMAliasProxyFixture", DefaultRoot: "/", NoCache: true, NoUpload: true}
+}
+func (d *readerAliasFixture) GetAddition() driver.Additional { return &d.RootPath }
+func (d *readerAliasFixture) Init(context.Context) error     { return nil }
+func (d *readerAliasFixture) Drop(context.Context) error     { return nil }
+func (d *readerAliasFixture) List(context.Context, model.Obj, model.ListArgs) ([]model.Obj, error) {
+	return []model.Obj{}, nil
+}
+func (d *readerAliasFixture) Link(context.Context, model.Obj, model.LinkArgs) (*model.Link, error) {
+	return nil, fmt.Errorf("fixture has no content")
+}
+func (d *readerAliasFixture) ResolveBackingPath(_ context.Context, rel string) (string, error) {
+	return utils.GetFullPath(d.rawMount, strings.TrimPrefix(rel, d.onlySub)), nil
+}
+func (d *readerAliasFixture) ResolvePublicPath(rawPath string) (string, bool) {
+	rawPath = utils.FixAndCleanPath(rawPath)
+	prefix := utils.FixAndCleanPath(path.Join(d.rawMount, d.onlySub))
+	if !utils.IsSubPath(prefix, rawPath) {
+		return "", false
+	}
+	rel := strings.TrimPrefix(rawPath, d.rawMount)
+	return utils.FixAndCleanPath(path.Join(d.aliasMount, rel)), true
+}
+
+func TestPrepareJMReaderBehindAlias(t *testing.T) {
+	setupProxyTest(t)
+	op.RegisterDriver(func() driver.Driver { return &readerFixture{} })
+	op.RegisterDriver(func() driver.Driver { return &readerAliasFixture{} })
+	database, e := gorm.Open(sqlite.Open(fmt.Sprintf("file:%s-%d?mode=memory&cache=shared", t.Name(), time.Now().UnixNano())), &gorm.Config{})
+	require.NoError(t, e)
+	previousDB := db.GetDb()
+	db.Init(database)
+	rawID, e := op.CreateStorage(context.Background(), model.Storage{
+		Driver:    "JMReaderFixture",
+		MountPath: "/raw_jm",
+		Addition:  `{"root_folder_path":"/"}`,
+	})
+	require.NoError(t, e)
+	aliasID, e := op.CreateStorage(context.Background(), model.Storage{
+		Driver:    "JMAliasProxyFixture",
+		MountPath: "/public",
+		Addition:  `{"root_folder_path":"/"}`,
+	})
+	require.NoError(t, e)
+	aliasDrv, err := op.GetStorageByMountPath("/public")
+	require.NoError(t, err)
+	aliasDrv.(*readerAliasFixture).rawMount = "/raw_jm"
+	aliasDrv.(*readerAliasFixture).aliasMount = "/public"
+	aliasDrv.(*readerAliasFixture).onlySub = "/所有漫画"
+
+	t.Cleanup(func() {
+		_ = op.DeleteStorageById(context.Background(), aliasID)
+		_ = op.DeleteStorageById(context.Background(), rawID)
+		if previousDB != nil {
+			db.Init(previousDB)
+		}
+		c, _ := database.DB()
+		_ = c.Close()
+	})
+
+	require.NoError(t, db.CreateMeta(&model.Meta{Path: "/public/所有漫画/2026/01/01/JM42", Hide: "^hidden$", HSub: true}))
+
+	user := &model.User{ID: 12, Role: model.GENERAL, BasePath: "/public"}
+	out := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(out)
+	c.Request = httptest.NewRequest("POST", "http://openlist.example/api/fs/other", nil)
+
+	m := &driver.JMReaderManifest{
+		Mode:          "server",
+		AlbumID:       "42",
+		ChapterID:     "42",
+		AlbumPath:     "/所有漫画/2026/01/01/JM42",
+		CanonicalPath: "/所有漫画/2026/01/01/JM42",
+		Cover:         "cover.jpg",
+		Chapters: []driver.JMReaderChapter{
+			{ID: "42", Name: "ch1", Path: "/所有漫画/2026/01/01/JM42/ch1"},
+			{ID: "43", Name: "hidden", Path: "/所有漫画/2026/01/01/JM42/hidden"},
+		},
+		TagLinks: []driver.JMReaderTag{
+			{Name: "InAlias", Path: "/所有漫画/2026/01/01/JM42"},
+			{Name: "OutsideAlias", Path: "/标签/Action"},
+		},
+		Pages: []driver.JMReaderPage{
+			{Name: "0001.png", URL: "https://cdn.example/0001.png", Segments: 4},
+		},
+	}
+
+	require.NoError(t, prepareJMReader(c, user, "/public/所有漫画/2026/01/01/JM42/ch1", "", m))
+	require.Equal(t, "/所有漫画/2026/01/01/JM42", m.AlbumPath)
+	require.Equal(t, "/所有漫画/2026/01/01/JM42", m.CanonicalPath)
+	require.Len(t, m.Chapters, 1)
+	require.Equal(t, "/所有漫画/2026/01/01/JM42/ch1", m.Chapters[0].Path)
+	// OutsideAlias falls back to /raw_jm/标签/Action, which is outside user.BasePath (/public) and filtered out.
+	require.Equal(t, []driver.JMReaderTag{{Name: "InAlias", Path: "/所有漫画/2026/01/01/JM42"}}, m.TagLinks)
+	require.Contains(t, m.Pages[0].URL, "/d/public/%E6%89%80%E6%9C%89%E6%BC%AB%E7%94%BB/2026/01/01/JM42/ch1/0001.png?sign=")
+	require.Contains(t, m.Cover, "/d/public/%E6%89%80%E6%9C%89%E6%BC%AB%E7%94%BB/2026/01/01/JM42/cover.jpg?sign=")
+	require.Zero(t, m.Pages[0].Segments)
 }

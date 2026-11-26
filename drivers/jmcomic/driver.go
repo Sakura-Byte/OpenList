@@ -252,21 +252,30 @@ func (d *JMComic) coverURL(a album) string {
 	base, _ := url.Parse(host)
 	return base.ResolveReference(u).String()
 }
-func (d *JMComic) Get(ctx context.Context, p string) (model.Obj, error) {
-	c, done, e := d.begin(ctx)
-	if e != nil {
-		return nil, e
+func extractJMID(seg string) (string, bool) {
+	if !strings.HasPrefix(seg, "JM") {
+		return "", false
 	}
-	defer done()
-	p = path.Clean("/" + strings.TrimPrefix(p, "/"))
-	o := folder("/")
-	if p == "/" {
-		return o, nil
+	s := seg[2:]
+	end := 0
+	for end < len(s) && s[end] >= '0' && s[end] <= '9' {
+		end++
 	}
-	for _, part := range strings.Split(strings.TrimPrefix(p, "/"), "/") {
-		children, e := d.list(c, o, driver.IsCachedTraversal(c))
-		if e != nil {
-			return nil, e
+	if end == 0 {
+		return "", false
+	}
+	idStr := s[:end]
+	if !validID(idStr) {
+		return "", false
+	}
+	return idStr, true
+}
+func (d *JMComic) resolveAlbumTail(ctx context.Context, obj *object, tail []string, skipUpstream bool) (model.Obj, error) {
+	cur := obj
+	for _, part := range tail {
+		children, err := d.list(ctx, cur, skipUpstream)
+		if err != nil {
+			return nil, err
 		}
 		var found *object
 		for _, v := range children {
@@ -278,9 +287,178 @@ func (d *JMComic) Get(ctx context.Context, p string) (model.Obj, error) {
 		if found == nil {
 			return nil, errs.ObjectNotFound
 		}
-		o = found
+		cur = found
 	}
-	return o, nil
+	return cur, nil
+}
+func (d *JMComic) getFeedAlbum(ctx context.Context, feedPath, albumSeg string) (cachedAlbum, error) {
+	jmID, ok := extractJMID(albumSeg)
+	if !ok {
+		return cachedAlbum{}, sql.ErrNoRows
+	}
+	a, err := scanAlbum(d.store.db.QueryRowContext(ctx, `SELECT a.data,'',a.detail_version,a.active,a.seen,a.error,a.retry_at FROM albums a JOIN feed_members m ON m.id=a.id WHERE m.path=? AND m.id=? AND a.active=1`, feedPath, jmID))
+	if err != nil {
+		return cachedAlbum{}, err
+	}
+	if a.Album.name() != albumSeg {
+		return cachedAlbum{}, sql.ErrNoRows
+	}
+	return a, nil
+}
+func (d *JMComic) Get(ctx context.Context, p string) (model.Obj, error) {
+	c, done, e := d.begin(ctx)
+	if e != nil {
+		return nil, e
+	}
+	defer done()
+	p = path.Clean("/" + strings.TrimPrefix(p, "/"))
+	if p == "/" {
+		return folder("/"), nil
+	}
+	cached := driver.IsCachedTraversal(c)
+	crawler := driver.IsCrawlerTraversal(c)
+	skipUpstream := cached || crawler
+	if p == "/所有漫画" {
+		return folder("/所有漫画"), nil
+	}
+	if strings.HasPrefix(p, "/所有漫画/") {
+		rest := strings.TrimPrefix(p, "/所有漫画/")
+		parts := strings.Split(rest, "/")
+		var albumPath string
+		var tail []string
+		if parts[0] == "日期未知" {
+			if len(parts) == 1 {
+				ok, err := d.store.hasPathPrefix(c, p)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return nil, errs.ObjectNotFound
+				}
+				return folder(p), nil
+			}
+			albumPath = path.Join("/所有漫画/日期未知", parts[1])
+			tail = parts[2:]
+		} else if len(parts) <= 3 {
+			ok, err := d.store.hasPathPrefix(c, p)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, errs.ObjectNotFound
+			}
+			return folder(p), nil
+		} else {
+			albumPath = path.Join("/所有漫画", parts[0], parts[1], parts[2], parts[3])
+			tail = parts[4:]
+		}
+		a, err := d.store.byPath(c, albumPath)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errs.ObjectNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		return d.resolveAlbumTail(c, d.albumObject(a.Album, path.Dir(albumPath)), tail, skipUpstream)
+	}
+	if cached {
+		return nil, errs.ObjectNotFound
+	}
+	parts := strings.Split(strings.TrimPrefix(p, "/"), "/")
+	root := parts[0]
+	switch root {
+	case "今日推荐", "最近更新":
+		if len(parts) == 1 {
+			return folder(p), nil
+		}
+		feedPath := "/" + root
+		a, err := d.getFeedAlbum(c, feedPath, parts[1])
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errs.ObjectNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		return d.resolveAlbumTail(c, d.albumObject(a.Album, feedPath), parts[2:], skipUpstream)
+	case "推荐", "排行榜", "分类":
+		if len(parts) == 1 {
+			return folder(p), nil
+		}
+		feedPath := "/" + root + "/" + parts[1]
+		var one int
+		err := d.store.db.QueryRowContext(c, `SELECT 1 FROM feeds WHERE path=?`, feedPath).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errs.ObjectNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(parts) == 2 {
+			return folder(feedPath), nil
+		}
+		a, err := d.getFeedAlbum(c, feedPath, parts[2])
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errs.ObjectNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		return d.resolveAlbumTail(c, d.albumObject(a.Album, feedPath), parts[3:], skipUpstream)
+	case "标签":
+		if len(parts) == 1 {
+			return folder("/标签"), nil
+		}
+		tagP := "/标签/" + parts[1]
+		t, err := d.store.tag(c, tagP)
+		if errors.Is(err, sql.ErrNoRows) && !crawler {
+			if loadErr := d.loadTagCatalog(c); loadErr == nil {
+				t, err = d.store.tag(c, tagP)
+			} else if len(parts) == 2 {
+				if tags, tErr := d.store.tags(c); tErr == nil && len(tags) == 0 {
+					return nil, loadErr
+				}
+			}
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errs.ObjectNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(parts) == 2 {
+			o := folder(t.Path)
+			o.tag = &model.TagInfo{Name: t.Name, Count: t.Count}
+			return o, nil
+		}
+		var fetchErr error
+		if !crawler {
+			fetchErr = d.ensureTagFeed(c, t.Name, false, true)
+		}
+		jmID, ok := extractJMID(parts[2])
+		if !ok {
+			if fetchErr != nil {
+				if items, err := d.store.tagAlbums(c, t); err == nil && len(items) == 0 {
+					return nil, fetchErr
+				}
+			}
+			return nil, errs.ObjectNotFound
+		}
+		a, err := d.store.tagAlbumByID(c, t, jmID)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && a.Album.name() != parts[2]) {
+			if fetchErr != nil {
+				if items, iErr := d.store.tagAlbums(c, t); iErr == nil && len(items) == 0 {
+					return nil, fetchErr
+				}
+			}
+			return nil, errs.ObjectNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		return d.resolveAlbumTail(c, d.albumObject(a.Album, t.Path), parts[3:], skipUpstream)
+	default:
+		return nil, errs.ObjectNotFound
+	}
 }
 func (d *JMComic) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
 	c, done, e := d.begin(ctx)
@@ -311,6 +489,7 @@ func (d *JMComic) list(ctx context.Context, o *object, cached bool) ([]model.Obj
 	if !o.IsDir() {
 		return nil, errs.NotFolder
 	}
+	crawler := driver.IsCrawlerTraversal(ctx)
 	p := o.Path
 	out := []model.Obj{}
 	if p == "/" {
@@ -323,11 +502,14 @@ func (d *JMComic) list(ctx context.Context, o *object, cached bool) ([]model.Obj
 		return out, nil
 	}
 	if o.albumID != "" {
-		return d.albumChildren(ctx, o, cached)
+		return d.albumChildren(ctx, o, cached || crawler)
 	}
 	if p == "/标签" {
 		if cached {
 			return out, nil
+		}
+		if crawler {
+			return d.tagFoldersCached(ctx)
 		}
 		return d.tagFolders(ctx)
 	}
@@ -337,7 +519,7 @@ func (d *JMComic) list(ctx context.Context, o *object, cached bool) ([]model.Obj
 		}
 		t := cachedTag{Name: o.tag.Name, Path: o.Path}
 		var fetchError error
-		if !cached {
+		if !crawler {
 			fetchError = d.ensureTagFeed(ctx, t.Name, false, true)
 		}
 		items, e := d.store.tagAlbums(ctx, t)
@@ -353,38 +535,35 @@ func (d *JMComic) list(ctx context.Context, o *object, cached bool) ([]model.Obj
 		return out, nil
 	}
 	if strings.HasPrefix(p, "/所有漫画") {
-		rows, e := d.store.db.QueryContext(ctx, `SELECT DISTINCT date FROM albums WHERE active=1 ORDER BY date DESC`)
-		if e != nil {
-			return nil, e
-		}
-		var dates []string
-		for rows.Next() {
-			var s string
-			if e = rows.Scan(&s); e != nil {
-				rows.Close()
-				return nil, e
-			}
-			a := album{Date: s}
-			dates = append(dates, a.datePath())
-		}
-		e = rows.Err()
-		rows.Close()
-		if e != nil {
-			return nil, e
-		}
 		prefix := strings.TrimRight(p, "/") + "/"
+		high := strings.TrimRight(p, "/") + "0"
+		cur := prefix
 		names := map[string]bool{}
 		leaf := false
-		for _, date := range dates {
-			if date == p {
+		for {
+			var rowPath string
+			e := d.store.db.QueryRowContext(ctx, `SELECT path FROM albums INDEXED BY album_paths WHERE active=1 AND path >= ? AND path < ? ORDER BY path LIMIT 1`, cur, high).Scan(&rowPath)
+			if errors.Is(e, sql.ErrNoRows) {
+				break
+			}
+			if e != nil {
+				return nil, e
+			}
+			rest := strings.TrimPrefix(rowPath, prefix)
+			seg, _, hasSlash := strings.Cut(rest, "/")
+			if !hasSlash {
 				leaf = true
+				break
 			}
-			if strings.HasPrefix(date, prefix) {
-				names[strings.Split(strings.TrimPrefix(date, prefix), "/")[0]] = true
+			names[seg] = true
+			next := prefix + seg + "0"
+			if next <= cur {
+				break
 			}
+			cur = next
 		}
 		if !leaf {
-			var ordered []string
+			ordered := make([]string, 0, len(names))
 			for name := range names {
 				ordered = append(ordered, name)
 			}
@@ -394,7 +573,7 @@ func (d *JMComic) list(ctx context.Context, o *object, cached bool) ([]model.Obj
 			}
 			return out, nil
 		}
-		items, e := d.store.albums(ctx, `SELECT `+albumColumns+` FROM albums WHERE active=1 AND substr(path,1,length(?))=? ORDER BY CAST(id AS INTEGER) DESC`, prefix, prefix)
+		items, e := d.store.albums(ctx, `SELECT `+albumListColumns+` FROM albums INDEXED BY album_paths WHERE active=1 AND path >= ? AND path < ? ORDER BY CAST(id AS INTEGER) DESC`, prefix, high)
 		if e != nil {
 			return nil, e
 		}
@@ -406,25 +585,26 @@ func (d *JMComic) list(ctx context.Context, o *object, cached bool) ([]model.Obj
 	if cached {
 		return out, nil
 	}
-	if p == "/推荐" || p == "/排行榜" || p == "/分类" || p == "/标签" {
-		rows, e := d.store.db.QueryContext(ctx, `SELECT path FROM feeds ORDER BY path`)
+	if p == "/推荐" || p == "/排行榜" || p == "/分类" {
+		prefix := p + "/"
+		high := p + "0"
+		rows, e := d.store.db.QueryContext(ctx, `SELECT path FROM feeds WHERE path >= ? AND path < ? ORDER BY path`, prefix, high)
 		if e != nil {
 			return nil, e
 		}
 		defer rows.Close()
-		prefix := p + "/"
 		for rows.Next() {
 			var name string
 			if e = rows.Scan(&name); e != nil {
 				return nil, e
 			}
-			if strings.HasPrefix(name, prefix) && !strings.Contains(strings.TrimPrefix(name, prefix), "/") {
+			if !strings.Contains(strings.TrimPrefix(name, prefix), "/") {
 				out = append(out, folder(name))
 			}
 		}
 		return out, rows.Err()
 	}
-	items, e := d.store.albums(ctx, `SELECT a.data,a.detail,a.detail_version,a.active,a.seen,a.error,a.retry_at FROM albums a JOIN feed_members m ON m.id=a.id WHERE m.path=? AND a.active=1 ORDER BY m.position`, p)
+	items, e := d.store.albums(ctx, `SELECT a.data,'',a.detail_version,a.active,a.seen,a.error,a.retry_at FROM albums a JOIN feed_members m ON m.id=a.id WHERE m.path=? AND a.active=1 ORDER BY m.position`, p)
 	if e != nil {
 		return nil, e
 	}
@@ -432,6 +612,13 @@ func (d *JMComic) list(ctx context.Context, o *object, cached bool) ([]model.Obj
 		out = append(out, d.albumObject(a.Album, p))
 	}
 	return out, nil
+}
+func albumReadme(a album, dt *detail, mode string) []byte {
+	readme := fmt.Sprintf("# %s\n\n- JM ID: %s\n- 上架日期: %s\n- Mode: %s\n", a.Name, string(a.ID), a.Date, mode)
+	if dt != nil {
+		readme += "\n" + dt.Description + "\n\nAuthors: " + strings.Join(dt.Authors, ", ") + "\nTags: " + strings.Join(dt.Tags, ", ") + "\n"
+	}
+	return []byte(readme)
 }
 func (d *JMComic) albumChildren(ctx context.Context, o *object, cached bool) ([]model.Obj, error) {
 	a, e := d.store.album(ctx, o.albumID)
@@ -449,11 +636,8 @@ func (d *JMComic) albumChildren(ctx context.Context, o *object, cached bool) ([]
 		}
 	}
 	out := []model.Obj{}
-	readme := fmt.Sprintf("# %s\n\n- JM ID: %s\n- 上架日期: %s\n- Mode: %s\n", a.Album.Name, o.albumID, a.Album.Date, d.Mode)
-	if dt != nil {
-		readme += "\n" + dt.Description + "\n\nAuthors: " + strings.Join(dt.Authors, ", ") + "\nTags: " + strings.Join(dt.Tags, ", ") + "\n"
-	}
-	r := &object{Object: model.Object{ID: o.ID + "/readme", Name: "README.md", Path: path.Join(o.Path, "README.md"), Size: int64(len([]byte(readme)))}, content: []byte(readme)}
+	readme := albumReadme(a.Album, dt, d.Mode)
+	r := &object{Object: model.Object{ID: o.ID + "/readme", Name: "README.md", Path: path.Join(o.Path, "README.md"), Size: int64(len(readme))}, content: readme}
 	out = append(out, r)
 	if o.chapterID == "" {
 		if cover := d.coverURL(a.Album); d.Mode == "server" && cover != "" {

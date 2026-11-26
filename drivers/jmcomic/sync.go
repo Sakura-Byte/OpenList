@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
+	"github.com/OpenListTeam/OpenList/v4/internal/updatesite"
+	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 )
 
 func (d *JMComic) recordFailure(ctx context.Context, kind, key string, e error) {
@@ -97,6 +99,12 @@ func (d *JMComic) syncCatalog(ctx context.Context, full bool, watermark int64) (
 	signatures := map[string]bool{}
 	maxUpdate := watermark
 	cutoff := (watermark+8*3600)/86400*86400 - 8*3600 // Re-read the upstream's UTC+8 calendar day.
+	changed := false
+	defer func() {
+		if changed && d.GetStorage().MountPath != "" {
+			updatesite.NotifyCatalogChanged(d.GetStorage().MountPath, updatesite.SourceIndex, updatesite.ReasonRefresh, true, "")
+		}
+	}()
 	for n := 1; n <= 100000; n++ {
 		items, e := d.catalogPage(ctx, n, "0", "mr", false)
 		if e != nil {
@@ -111,7 +119,11 @@ func (d *JMComic) syncCatalog(ctx context.Context, full bool, watermark int64) (
 				return watermark, errors.New("JMComic catalog unexpectedly empty")
 			}
 			if full {
-				if e = d.confirmMissing(ctx, generation); e != nil {
+				hidden, e := d.confirmMissing(ctx, generation)
+				if hidden {
+					changed = true
+				}
+				if e != nil {
 					return watermark, e
 				}
 			}
@@ -144,8 +156,12 @@ func (d *JMComic) syncCatalog(ctx context.Context, full bool, watermark int64) (
 			return watermark, errors.New("JMComic catalog pagination made no progress")
 		}
 		signatures[signature] = true
-		if e = d.store.upsert(ctx, items, generation); e != nil {
+		upserted, e := d.store.upsertReport(ctx, items, generation)
+		if e != nil {
 			return watermark, e
+		}
+		if upserted {
+			changed = true
 		}
 		if !full && older {
 			return maxUpdate, nil
@@ -153,10 +169,10 @@ func (d *JMComic) syncCatalog(ctx context.Context, full bool, watermark int64) (
 	}
 	return watermark, errors.New("JMComic catalog exceeded pagination safety limit")
 }
-func (d *JMComic) confirmMissing(ctx context.Context, generation string) error {
+func (d *JMComic) confirmMissing(ctx context.Context, generation string) (bool, error) {
 	missing, e := d.store.albums(ctx, `SELECT `+albumColumns+` FROM albums WHERE active=1 AND seen<>?`, generation)
 	if e != nil {
-		return e
+		return false, e
 	}
 	var removed []album
 	for _, a := range missing {
@@ -164,12 +180,15 @@ func (d *JMComic) confirmMissing(ctx context.Context, generation string) error {
 		if unavailable(e) {
 			removed = append(removed, a.Album)
 		} else if e != nil {
-			return e
+			return false, e
 		} else if e = d.store.saveDetail(ctx, a, dt); e != nil {
-			return e
+			return false, e
 		}
 	}
-	return d.store.hideBatch(ctx, removed)
+	if len(removed) == 0 {
+		return false, nil
+	}
+	return true, d.store.hideBatch(ctx, removed)
 }
 
 type section struct {
@@ -454,16 +473,16 @@ func (d *JMComic) taskLoop() {
 		d.mu.Lock()
 		d.manualCurrent = kind + " " + key
 		d.mu.Unlock()
+		var albumObj cachedAlbum
 		switch kind {
 		case "tag_catalog":
 			e = d.fetchTagCatalog(d.ctx, manual)
 		case "tag":
 			e = d.ensureTagFeed(d.ctx, key, true, manual)
 		case "album":
-			var a cachedAlbum
-			a, e = d.store.album(d.ctx, key)
+			albumObj, e = d.store.album(d.ctx, key)
 			if e == nil {
-				_, e = d.loadDetail(d.ctx, a, true, manual)
+				_, e = d.loadDetail(d.ctx, albumObj, true, manual)
 			}
 		case "chapter":
 			parts := strings.Split(key, "/")
@@ -471,16 +490,18 @@ func (d *JMComic) taskLoop() {
 				e = errors.New("invalid JMComic chapter task")
 				break
 			}
-			var a cachedAlbum
-			a, e = d.store.album(d.ctx, parts[0])
+			albumObj, e = d.store.album(d.ctx, parts[0])
 			if e == nil {
-				_, e = d.loadTree(d.ctx, a, parts[1], true, manual)
+				_, e = d.loadTree(d.ctx, albumObj, parts[1], true, manual)
 			}
 		default:
 			e = errors.New("unknown JMComic task")
 		}
 		if e == nil {
 			d.store.db.ExecContext(d.ctx, `DELETE FROM tasks WHERE kind=? AND key=?`, kind, key)
+			if manual && (kind == "album" || kind == "chapter") && albumObj.Album.ID != "" && d.GetStorage().MountPath != "" {
+				updatesite.NotifyCatalogChanged(utils.GetFullPath(d.GetStorage().MountPath, albumObj.Album.canonical()), updatesite.SourceIndex, updatesite.ReasonRefresh, true, "")
+			}
 		} else {
 			d.recordFailure(d.ctx, kind, key, e)
 		}

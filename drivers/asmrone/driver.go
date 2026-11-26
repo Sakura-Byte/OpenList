@@ -163,6 +163,57 @@ func nodeObject(w cachedWork, n track, parent string) *object {
 	}
 	return &object{Object: model.Object{ID: id, Name: n.Title, Path: path.Join(parent, n.Title), IsFolder: n.isDir(), Size: int64(n.Size), Modified: w.modified()}, workID: int64(w.ID), node: n}
 }
+func isCachedOnly(ctx context.Context) bool {
+	return driver.IsCachedTraversal(ctx) || driver.IsCrawlerTraversal(ctx)
+}
+
+func hasTopLevelTitleFold(nodes []track, target string) bool {
+	for _, n := range nodes {
+		if strings.EqualFold(n.Title, target) {
+			return true
+		}
+	}
+	return false
+}
+
+func findTrackInWork(w cachedWork, segments []string) (track, string, error) {
+	cur := w.Tracks
+	curPath := w.path()
+	for i, segment := range segments {
+		foundIdx := -1
+		for idx, n := range cur {
+			if n.Title == segment {
+				foundIdx = idx
+				break
+			}
+		}
+		if foundIdx < 0 {
+			return track{}, "", errs.ObjectNotFound
+		}
+		matched := cur[foundIdx]
+		curPath = path.Join(curPath, matched.Title)
+		if i < len(segments)-1 {
+			if !matched.isDir() {
+				return track{}, "", errs.NotFolder
+			}
+			cur = matched.Children
+		} else {
+			return matched, curPath, nil
+		}
+	}
+	return track{}, "", errs.ObjectNotFound
+}
+
+func (d *ASMRONE) ensureWorkTracks(ctx context.Context, w cachedWork, cachedOnly bool) (cachedWork, error) {
+	if w.HasTracks || cachedOnly {
+		return w, nil
+	}
+	if _, err := d.loadTracks(ctx, int64(w.ID), false, true); err != nil {
+		return w, err
+	}
+	return d.store.byID(ctx, int64(w.ID))
+}
+
 func (d *ASMRONE) Get(ctx context.Context, p string) (model.Obj, error) {
 	p = path.Clean("/" + strings.TrimPrefix(p, "/"))
 	if p == "/" {
@@ -179,6 +230,19 @@ func (d *ASMRONE) Get(ctx context.Context, p string) (model.Obj, error) {
 		}
 		return rangeObject(info), nil
 	}
+	if len(parts) == 2 {
+		w, err := d.store.byNameMeta(ctx, parts[1])
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errs.ObjectNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		if parts[0] != w.rangeName() {
+			return nil, errs.ObjectNotFound
+		}
+		return workObject(w), nil
+	}
 	w, err := d.store.byName(ctx, parts[1])
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errs.ObjectNotFound
@@ -189,40 +253,30 @@ func (d *ASMRONE) Get(ctx context.Context, p string) (model.Obj, error) {
 	if parts[0] != w.rangeName() {
 		return nil, errs.ObjectNotFound
 	}
-	if len(parts) == 2 {
-		return workObject(w), nil
-	}
-	nodes, err := d.workChildren(ctx, w, w.path(), driver.IsCachedTraversal(ctx))
+	w, err = d.ensureWorkTracks(ctx, w, isCachedOnly(ctx))
 	if err != nil {
 		return nil, err
 	}
-	var found model.Obj
-	for i, segment := range parts[2:] {
-		found = nil
-		for _, obj := range nodes {
-			if obj.GetName() == segment {
-				found = obj
-				break
-			}
+	matched, matchedPath, err := findTrackInWork(w, parts[2:])
+	if err == nil {
+		return nodeObject(w, matched, path.Dir(matchedPath)), nil
+	}
+	if !errors.Is(err, errs.ObjectNotFound) {
+		return nil, err
+	}
+	if len(parts) == 3 {
+		if parts[2] == "README.md" && !hasTopLevelTitleFold(w.Tracks, "readme.md") {
+			content := w.readme()
+			return &object{Object: model.Object{ID: fmt.Sprintf("%d:readme", w.ID), Name: "README.md", Path: path.Join(w.path(), "README.md"), Size: int64(len(content)), Modified: w.modified()}, workID: int64(w.ID), content: content}, nil
 		}
-		if found == nil {
-			return nil, errs.ObjectNotFound
-		}
-		if i < len(parts)-3 {
-			o := found.(*object)
-			if !o.IsDir() {
-				return nil, errs.NotFolder
-			}
-			nodes = make([]model.Obj, 0, len(o.node.Children))
-			for _, n := range o.node.Children {
-				nodes = append(nodes, nodeObject(w, n, o.Path))
-			}
+		if parts[2] == "cover.jpg" && w.Cover != "" && !hasTopLevelTitleFold(w.Tracks, "cover.jpg") {
+			return &object{Object: model.Object{ID: fmt.Sprintf("%d:cover", w.ID), Name: "cover.jpg", Path: path.Join(w.path(), "cover.jpg"), Modified: w.modified()}, workID: int64(w.ID), cover: w.Cover}, nil
 		}
 	}
-	return found, nil
+	return nil, errs.ObjectNotFound
 }
 func (d *ASMRONE) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
-	return d.list(ctx, dir, driver.IsCachedTraversal(ctx))
+	return d.list(ctx, dir, isCachedOnly(ctx))
 }
 func (d *ASMRONE) ListCached(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
 	return d.list(driver.WithCachedTraversal(ctx), dir, true)
@@ -268,33 +322,37 @@ func (d *ASMRONE) list(ctx context.Context, dir model.Obj, cachedOnly bool) ([]m
 	if len(parts) == 2 {
 		return d.workChildren(ctx, w, p, cachedOnly)
 	}
-	obj, err := d.Get(ctx, p)
+	w, err = d.ensureWorkTracks(ctx, w, cachedOnly)
 	if err != nil {
 		return nil, err
 	}
-	o := obj.(*object)
-	if !o.IsDir() {
+	matched, _, err := findTrackInWork(w, parts[2:])
+	if errors.Is(err, errs.ObjectNotFound) {
+		if len(parts) == 3 && ((parts[2] == "README.md" && !hasTopLevelTitleFold(w.Tracks, "readme.md")) || (parts[2] == "cover.jpg" && w.Cover != "" && !hasTopLevelTitleFold(w.Tracks, "cover.jpg"))) {
+			return nil, errs.NotFolder
+		}
+		return nil, errs.ObjectNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !matched.isDir() {
 		return nil, errs.NotFolder
 	}
-	result := make([]model.Obj, 0, len(o.node.Children))
-	for _, n := range o.node.Children {
+	result := make([]model.Obj, 0, len(matched.Children))
+	for _, n := range matched.Children {
 		result = append(result, nodeObject(w, n, p))
 	}
 	return result, nil
 }
 func (d *ASMRONE) workChildren(ctx context.Context, w cachedWork, p string, cachedOnly bool) ([]model.Obj, error) {
-	nodes := w.Tracks
-	if !w.HasTracks && !cachedOnly {
-		var err error
-		nodes, err = d.loadTracks(ctx, int64(w.ID), false, true)
-		if err != nil {
-			return nil, err
-		}
-		w, err = d.store.byID(ctx, int64(w.ID))
-		if err != nil {
-			return nil, err
-		}
+	cachedOnly = cachedOnly || isCachedOnly(ctx)
+	var err error
+	w, err = d.ensureWorkTracks(ctx, w, cachedOnly)
+	if err != nil {
+		return nil, err
 	}
+	nodes := w.Tracks
 	result := make([]model.Obj, 0, len(nodes)+2)
 	names := map[string]bool{}
 	for _, n := range nodes {

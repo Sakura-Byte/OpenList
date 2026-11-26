@@ -79,6 +79,21 @@ func TestIsSearchNodeAccessible(t *testing.T) {
 			want:         false,
 			wantMetaPath: "",
 		},
+		{
+			name:         "access paths allows when second alias is visible",
+			metas:        map[string]*model.Meta{"/标签/Hidden": {Path: "/标签/Hidden", Hide: "JM42", HSub: true}},
+			node:         model.SearchNode{Parent: "/所有漫画/2026/01/01", Name: "JM42", IsDir: true, AccessPath: "/标签/Hidden/JM42", AccessPaths: []string{"/标签/Hidden/JM42", "/标签/Visible/JM42"}},
+			want:         true,
+			wantMetaPath: "/所有漫画/2026/01/01/JM42",
+		},
+		{
+			name:         "access paths denies when all aliases are hidden or outside base",
+			basePath:     "/public",
+			metas:        map[string]*model.Meta{"/public/标签/Hidden": {Path: "/public/标签/Hidden", ReadUsers: []uint{1}, ReadUsersSub: true}},
+			node:         model.SearchNode{Parent: "/public/所有漫画/2026/01/01", Name: "JM42", IsDir: true, AccessPaths: []string{"/public/标签/Hidden/JM42", "/other/标签/Visible/JM42"}},
+			want:         false,
+			wantMetaPath: "/public/标签/Hidden/JM42",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

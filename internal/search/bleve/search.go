@@ -26,6 +26,9 @@ func (b *Bleve) Config() searcher.Config {
 }
 
 func (b *Bleve) Search(ctx context.Context, req model.SearchReq) ([]model.SearchNode, int64, error) {
+	if req.Parent != "" && utils.FixAndCleanPath(req.Parent) != "/" {
+		return b.SearchFiltered(ctx, req, nil)
+	}
 	reqQuery := buildQuery(req)
 	search := bleve.NewSearchRequest(reqQuery)
 	search.SortBy([]string{"name", "_id"})

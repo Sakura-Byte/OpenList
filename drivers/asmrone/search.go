@@ -143,22 +143,39 @@ func (d *ASMRONE) SearchCached(ctx context.Context, req model.SearchReq, emit fu
 				continue
 			}
 			var nodes []searchTrack
-			readmeCandidate := driver.CachedSearchMatch(req, model.SearchNode{Parent: p, Name: "README.md"})
-			coverCandidate := driver.CachedSearchMatch(req, model.SearchNode{Parent: p, Name: "cover.jpg"})
-			if v.tracks != "" && (readmeCandidate || coverCandidate || treeMayMatch(v.tracks, treeWords)) {
+			unmarshaled := false
+			if v.tracks != "" && treeMayMatch(v.tracks, treeWords) {
 				if err = json.Unmarshal([]byte(v.tracks), &nodes); err != nil {
 					return err
 				}
+				unmarshaled = true
 				if err = walk(p, nodes); err != nil {
 					return err
 				}
 			}
-			names := map[string]bool{}
-			for _, n := range nodes {
-				names[strings.ToLower(n.Title)] = true
+			readmeCandidate := driver.CachedSearchMatch(req, model.SearchNode{Parent: p, Name: "README.md"})
+			coverCandidate := driver.CachedSearchMatch(req, model.SearchNode{Parent: p, Name: "cover.jpg"})
+			if !readmeCandidate && !coverCandidate {
+				continue
 			}
-			readme := !names["readme.md"] && readmeCandidate
-			cover := !names["cover.jpg"] && coverCandidate
+			if v.tracks != "" && !unmarshaled {
+				lowerTracks := strings.ToLower(v.tracks)
+				if (readmeCandidate && strings.Contains(lowerTracks, "readme.md")) || (coverCandidate && strings.Contains(lowerTracks, "cover.jpg")) {
+					if err = json.Unmarshal([]byte(v.tracks), &nodes); err != nil {
+						return err
+					}
+				}
+			}
+			var hasReadme, hasCover bool
+			for _, n := range nodes {
+				if strings.EqualFold(n.Title, "readme.md") {
+					hasReadme = true
+				} else if strings.EqualFold(n.Title, "cover.jpg") {
+					hasCover = true
+				}
+			}
+			readme := !hasReadme && readmeCandidate
+			cover := !hasCover && coverCandidate
 			if !readme && !cover {
 				continue
 			}

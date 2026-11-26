@@ -36,11 +36,13 @@ func openStore(filename string) (*cacheStore, error) {
 		`PRAGMA journal_mode=WAL`, `PRAGMA busy_timeout=5000`,
 		`CREATE TABLE IF NOT EXISTS albums (id TEXT PRIMARY KEY,data TEXT NOT NULL,path TEXT NOT NULL UNIQUE,date TEXT NOT NULL,updated INTEGER NOT NULL,detail TEXT NOT NULL DEFAULT '',detail_version INTEGER NOT NULL DEFAULT -1,active INTEGER NOT NULL DEFAULT 1,seen TEXT NOT NULL DEFAULT '',error TEXT NOT NULL DEFAULT '',retry_at INTEGER NOT NULL DEFAULT 0)`,
 		`CREATE INDEX IF NOT EXISTS album_dates ON albums(active,date)`,
+		`CREATE INDEX IF NOT EXISTS album_paths ON albums(active,path)`,
 		`CREATE TABLE IF NOT EXISTS chapters (id TEXT PRIMARY KEY,album_id TEXT NOT NULL,data TEXT NOT NULL,version INTEGER NOT NULL)`,
 		`CREATE INDEX IF NOT EXISTS chapter_albums ON chapters(album_id)`,
 		`CREATE TABLE IF NOT EXISTS feeds (path TEXT PRIMARY KEY,updated INTEGER NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS tags (name TEXT PRIMARY KEY,path TEXT NOT NULL UNIQUE)`,
 		`CREATE TABLE IF NOT EXISTS feed_members (path TEXT NOT NULL,id TEXT NOT NULL,position INTEGER NOT NULL,PRIMARY KEY(path,id))`,
+		`CREATE INDEX IF NOT EXISTS feed_members_id ON feed_members(id)`,
 		`CREATE TABLE IF NOT EXISTS state (id INTEGER PRIMARY KEY CHECK(id=1),data TEXT NOT NULL)`,
 		`CREATE TABLE IF NOT EXISTS tasks (kind TEXT NOT NULL,key TEXT NOT NULL,retry_at INTEGER NOT NULL DEFAULT 0,error TEXT NOT NULL DEFAULT '',manual INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(kind,key))`,
 		`DROP TABLE IF EXISTS index_jobs`,
@@ -65,6 +67,7 @@ func openStore(filename string) (*cacheStore, error) {
 }
 
 const albumColumns = `data,detail,detail_version,active,seen,error,retry_at`
+const albumListColumns = `data,'',detail_version,active,seen,error,retry_at`
 
 func scanAlbum(r interface{ Scan(...any) error }) (cachedAlbum, error) {
 	var a cachedAlbum
@@ -88,6 +91,24 @@ func (s *cacheStore) album(ctx context.Context, key string) (cachedAlbum, error)
 func (s *cacheStore) byPath(ctx context.Context, p string) (cachedAlbum, error) {
 	return scanAlbum(s.db.QueryRowContext(ctx, `SELECT `+albumColumns+` FROM albums WHERE path=? AND active=1`, p))
 }
+func (s *cacheStore) hasActiveAlbums(ctx context.Context) (bool, error) {
+	var one int
+	e := s.db.QueryRowContext(ctx, `SELECT 1 FROM albums INDEXED BY album_paths WHERE active=1 LIMIT 1`).Scan(&one)
+	if errors.Is(e, sql.ErrNoRows) {
+		return false, nil
+	}
+	return e == nil, e
+}
+func (s *cacheStore) hasPathPrefix(ctx context.Context, p string) (bool, error) {
+	low := p + "/"
+	high := p + "0"
+	var one int
+	e := s.db.QueryRowContext(ctx, `SELECT 1 FROM albums INDEXED BY album_paths WHERE active=1 AND path >= ? AND path < ? LIMIT 1`, low, high).Scan(&one)
+	if errors.Is(e, sql.ErrNoRows) {
+		return false, nil
+	}
+	return e == nil, e
+}
 func (s *cacheStore) albums(ctx context.Context, query string, args ...any) ([]cachedAlbum, error) {
 	r, e := s.db.QueryContext(ctx, query, args...)
 	if e != nil {
@@ -105,24 +126,30 @@ func (s *cacheStore) albums(ctx context.Context, query string, args ...any) ([]c
 	return out, r.Err()
 }
 func (s *cacheStore) upsert(ctx context.Context, items []album, generation string) error {
+	_, e := s.upsertReport(ctx, items, generation)
+	return e
+}
+func (s *cacheStore) upsertReport(ctx context.Context, items []album, generation string) (bool, error) {
 	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
-		return e
+		return false, e
 	}
 	defer tx.Rollback()
+	changed := false
 	for _, a := range items {
 		if !validID(string(a.ID)) || a.Name == "" {
-			return errors.New("invalid JMComic album summary")
+			return false, errors.New("invalid JMComic album summary")
 		}
 		var raw string
-		e := tx.QueryRowContext(ctx, `SELECT data FROM albums WHERE id=?`, string(a.ID)).Scan(&raw)
+		var wasActive int
+		e := tx.QueryRowContext(ctx, `SELECT data,active FROM albums WHERE id=?`, string(a.ID)).Scan(&raw, &wasActive)
 		if e != nil && !errors.Is(e, sql.ErrNoRows) {
-			return e
+			return false, e
 		}
 		if raw != "" {
 			var old album
 			if e = json.Unmarshal([]byte(raw), &old); e != nil {
-				return e
+				return false, e
 			}
 			if a.Date == "" {
 				a.Date = old.Date
@@ -136,12 +163,17 @@ func (s *cacheStore) upsert(ctx context.Context, items []album, generation strin
 			if a.Author == "" {
 				a.Author = old.Author
 			}
+			if wasActive == 0 || old.Name != a.Name || old.Date != a.Date || old.Updated != a.Updated || old.Image != a.Image || old.Author != a.Author {
+				changed = true
+			}
+		} else {
+			changed = true
 		}
 		if _, e = tx.ExecContext(ctx, `INSERT INTO albums(id,data,path,date,updated,seen) VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET data=excluded.data,path=excluded.path,date=excluded.date,updated=excluded.updated,active=1,seen=CASE WHEN excluded.seen='' THEN albums.seen ELSE excluded.seen END`, string(a.ID), encode(a), a.canonical(), a.Date, int64(a.Updated), generation); e != nil {
-			return e
+			return false, e
 		}
 	}
-	return tx.Commit()
+	return changed, tx.Commit()
 }
 func (s *cacheStore) saveDetail(ctx context.Context, a cachedAlbum, dt detail) error {
 	tx, e := s.db.BeginTx(ctx, nil)

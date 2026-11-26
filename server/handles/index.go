@@ -116,7 +116,10 @@ func ClearIndex(c *gin.Context) {
 		common.ErrorStrResp(c, "index is running", 400)
 		return
 	}
-	search.Clear(c)
+	if err := search.Clear(c); err != nil {
+		common.ErrorResp(c, err, 500)
+		return
+	}
 	search.WriteProgress(&model.IndexProgress{
 		ObjCount:     0,
 		IsDone:       true,

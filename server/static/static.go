@@ -211,18 +211,10 @@ func Static(r *gin.RouterGroup, noRoute func(handlers ...gin.HandlerFunc)) {
 
 	utils.Log.Debug("Setting up catch-all route...")
 	noRoute(func(c *gin.Context) {
-		if c.Request.Method != "GET" && c.Request.Method != "POST" {
-			c.Status(405)
+		if c.Request.Method != http.MethodGet && c.Request.Method != http.MethodHead && c.Request.Method != http.MethodPost {
+			c.Status(http.StatusMethodNotAllowed)
 			return
 		}
-		c.Header("Content-Type", "text/html")
-		c.Status(200)
-		if strings.HasPrefix(c.Request.URL.Path, "/@manage") {
-			_, _ = c.Writer.WriteString(conf.ManageHtml)
-		} else {
-			_, _ = c.Writer.WriteString(conf.IndexHtml)
-		}
-		c.Writer.Flush()
-		c.Writer.WriteHeaderNow()
+		serveIndexHTML(c)
 	})
 }

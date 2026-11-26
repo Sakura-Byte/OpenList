@@ -33,3 +33,12 @@ func CachedSearchMatch(req model.SearchReq, node model.SearchNode) bool {
 	}
 	return true
 }
+
+type AliasTarget struct {
+	AliasSubPath string
+	BackingPath  string
+}
+
+type AliasTargetProvider interface {
+	AliasTargets() []AliasTarget
+}

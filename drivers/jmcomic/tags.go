@@ -86,10 +86,16 @@ func (s *cacheStore) tag(ctx context.Context, p string) (cachedTag, error) {
 	return cachedTag{}, sql.ErrNoRows
 }
 func (s *cacheStore) tagAlbums(ctx context.Context, t cachedTag) ([]cachedAlbum, error) {
-	return s.albums(ctx, `SELECT `+albumColumns+` FROM albums WHERE active=1 AND (
+	return s.albums(ctx, `SELECT `+albumListColumns+` FROM albums WHERE active=1 AND (
 	 id IN (SELECT id FROM feed_members WHERE path=?) OR
 	 EXISTS(SELECT 1 FROM json_each(CASE WHEN detail='' THEN '{}' ELSE detail END,'$.tags') WHERE trim(value)=?)
 	) ORDER BY updated DESC,CAST(id AS INTEGER) DESC`, t.Path, t.Name)
+}
+func (s *cacheStore) tagAlbumByID(ctx context.Context, t cachedTag, id string) (cachedAlbum, error) {
+	return scanAlbum(s.db.QueryRowContext(ctx, `SELECT `+albumListColumns+` FROM albums WHERE id=? AND active=1 AND (
+	 EXISTS(SELECT 1 FROM feed_members WHERE path=? AND id=?) OR
+	 EXISTS(SELECT 1 FROM json_each(CASE WHEN detail='' THEN '{}' ELSE detail END,'$.tags') WHERE trim(value)=?)
+	)`, id, t.Path, id, t.Name))
 }
 func (d *JMComic) syncTagCatalog(ctx context.Context) error {
 	return d.fetchTagCatalog(ctx, false)
@@ -151,6 +157,22 @@ func (d *JMComic) loadTagCatalog(ctx context.Context) error {
 		return r.Err
 	}
 }
+func buildTagFolders(tags []cachedTag) []model.Obj {
+	out := make([]model.Obj, 0, len(tags))
+	for _, t := range tags {
+		o := folder(t.Path)
+		o.tag = &model.TagInfo{Name: t.Name, Count: t.Count}
+		out = append(out, o)
+	}
+	return out
+}
+func (d *JMComic) tagFoldersCached(ctx context.Context) ([]model.Obj, error) {
+	tags, err := d.store.tags(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return buildTagFolders(tags), nil
+}
 func (d *JMComic) tagFolders(ctx context.Context) ([]model.Obj, error) {
 	fetchError := d.loadTagCatalog(ctx)
 	tags, err := d.store.tags(ctx)
@@ -160,13 +182,7 @@ func (d *JMComic) tagFolders(ctx context.Context) ([]model.Obj, error) {
 	if fetchError != nil && len(tags) == 0 {
 		return nil, fetchError
 	}
-	var out []model.Obj
-	for _, t := range tags {
-		o := folder(t.Path)
-		o.tag = &model.TagInfo{Name: t.Name, Count: t.Count}
-		out = append(out, o)
-	}
-	return out, nil
+	return buildTagFolders(tags), nil
 }
 func (d *JMComic) ensureTagFeed(ctx context.Context, name string, force, high bool) error {
 	if !force {
@@ -227,7 +243,7 @@ func (s *cacheStore) visitedTags(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT path FROM feeds WHERE substr(path,1,length('/标签/'))='/标签/'`)
+	rows, err := s.db.QueryContext(ctx, `SELECT path FROM feeds WHERE path >= '/标签/' AND path < '/标签0'`)
 	if err != nil {
 		return nil, err
 	}

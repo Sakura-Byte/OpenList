@@ -58,7 +58,8 @@ func TestRangeFoldersSharePrefixesAndScanOnlyCache(t *testing.T) {
 		{ID: 4, SourceID: "RJ120000", Title: "Next range"},
 		{ID: 5, SourceID: "RJ01011776", Title: "Eight digits"},
 	}
-	require.NoError(t, d.store.upsertPage(ctx, works, "current"))
+	_, err := d.store.upsertPage(ctx, works, "current")
+	require.NoError(t, err)
 	root, err := d.Get(ctx, "/")
 	require.NoError(t, err)
 	ranges, err := d.List(ctx, root, model.ListArgs{Refresh: true})
@@ -109,11 +110,13 @@ func TestRangeChangesSearchAndHideEmptyFolder(t *testing.T) {
 	d := newTestDriver(t, "http://127.0.0.1:1", t.TempDir())
 	ctx := context.Background()
 	w := work{ID: 42, SourceID: "RJ117765", Title: "Original"}
-	require.NoError(t, d.store.upsertPage(ctx, []work{w}, "first"))
+	_, err := d.store.upsertPage(ctx, []work{w}, "first")
+	require.NoError(t, err)
 	old, err := d.store.byID(ctx, 42)
 	require.NoError(t, err)
 	w.SourceID, w.Title = "BJ120001", "Renamed"
-	require.NoError(t, d.store.upsertPage(ctx, []work{w}, "next"))
+	_, err = d.store.upsertPage(ctx, []work{w}, "next")
+	require.NoError(t, err)
 	_, err = d.Get(ctx, "/RJ110000~RJ119999")
 	require.Error(t, err)
 	// A fetch begun before a rename still belongs to the current cached path.
@@ -122,14 +125,18 @@ func TestRangeChangesSearchAndHideEmptyFolder(t *testing.T) {
 	req := model.SearchReq{Parent: "/", Keywords: "track.mp3"}
 	require.NoError(t, d.SearchCached(ctx, req, func(n model.SearchNode) error { nodes = append(nodes, n); return nil }))
 	require.Equal(t, []model.SearchNode{{Parent: "/RJ120000~RJ129999/BJ120001 Renamed", Name: "track.mp3"}}, nodes)
-	require.NoError(t, d.store.finishFull(ctx, "missing"))
+	deactivated, err := d.store.finishFull(ctx, "missing")
+	require.NoError(t, err)
+	require.True(t, deactivated)
 	nodes = nil
 	require.NoError(t, d.SearchCached(ctx, req, func(n model.SearchNode) error { nodes = append(nodes, n); return nil }))
 	require.Empty(t, nodes)
 	ranges, err := d.store.ranges(ctx)
 	require.NoError(t, err)
 	require.Empty(t, ranges)
-	require.NoError(t, d.store.upsertPage(ctx, []work{w}, "restored"))
+	reactivated, err := d.store.upsertPage(ctx, []work{w}, "restored")
+	require.NoError(t, err)
+	require.True(t, reactivated)
 	restored, err := d.store.byID(ctx, 42)
 	require.NoError(t, err)
 	require.True(t, restored.HasTracks)
@@ -159,7 +166,8 @@ func TestGroupedProxyRecoveryWithoutHash(t *testing.T) {
 	defer server.Close()
 	d := newTestDriver(t, server.URL, t.TempDir())
 	ctx := context.Background()
-	require.NoError(t, d.store.upsertPage(ctx, []work{{ID: 71, SourceID: "BJ117765", Title: "Audio"}}, ""))
+	_, err := d.store.upsertPage(ctx, []work{{ID: 71, SourceID: "BJ117765", Title: "Audio"}}, "")
+	require.NoError(t, err)
 	w, err := d.store.byID(ctx, 71)
 	require.NoError(t, err)
 	require.NoError(t, d.store.saveTracks(ctx, w, []track{{Type: "folder", Title: "nested", Children: []track{{Type: "audio", Title: "audio.mp3", Stream: server.URL + "/old"}}}}, time.Now().Unix()))

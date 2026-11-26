@@ -68,25 +68,45 @@ func (s *cacheStore) saveState(ctx context.Context, state syncState) error {
 	return err
 }
 
-func scanWork(row interface{ Scan(...any) error }) (cachedWork, error) {
+func scanWorkFields(row interface{ Scan(...any) error }, scanTracks bool) (cachedWork, error) {
 	var w cachedWork
-	var raw, tracks string
-	err := row.Scan(&w.DirectoryName, &raw, &w.Active, &tracks, &w.TracksAt, &w.Error, &w.RetryAt, &w.ModifiedAt)
+	var raw string
+	var tracks string
+	var hasTracks bool
+	var err error
+	if scanTracks {
+		err = row.Scan(&w.DirectoryName, &raw, &w.Active, &tracks, &w.TracksAt, &w.Error, &w.RetryAt, &w.ModifiedAt)
+	} else {
+		err = row.Scan(&w.DirectoryName, &raw, &w.Active, &hasTracks, &w.TracksAt, &w.Error, &w.RetryAt, &w.ModifiedAt)
+	}
 	if err != nil {
 		return w, err
 	}
 	if err = json.Unmarshal([]byte(raw), &w.work); err != nil {
 		return w, err
 	}
-	w.HasTracks = tracks != ""
-	if w.HasTracks {
-		err = json.Unmarshal([]byte(tracks), &w.Tracks)
+	if scanTracks {
+		w.HasTracks = tracks != ""
+		if w.HasTracks {
+			err = json.Unmarshal([]byte(tracks), &w.Tracks)
+		}
+	} else {
+		w.HasTracks = hasTracks
 	}
 	return w, err
 }
 
+func scanWork(row interface{ Scan(...any) error }) (cachedWork, error) {
+	return scanWorkFields(row, true)
+}
+
+func scanWorkMeta(row interface{ Scan(...any) error }) (cachedWork, error) {
+	return scanWorkFields(row, false)
+}
+
 const workModifiedColumn = `COALESCE((SELECT modified_at FROM work_changes WHERE work_id=works.id),0)`
 const workColumns = `name,data,active,tracks,tracks_at,error,retry_at,` + workModifiedColumn
+const workMetaColumns = `name,data,active,tracks<>'',tracks_at,error,retry_at,` + workModifiedColumn
 
 func (s *cacheStore) byID(ctx context.Context, id int64) (cachedWork, error) {
 	return scanWork(s.db.QueryRowContext(ctx, `SELECT `+workColumns+` FROM works WHERE id=?`, id))
@@ -94,12 +114,60 @@ func (s *cacheStore) byID(ctx context.Context, id int64) (cachedWork, error) {
 func (s *cacheStore) byName(ctx context.Context, name string) (cachedWork, error) {
 	return scanWork(s.db.QueryRowContext(ctx, `SELECT `+workColumns+` FROM works WHERE name=? AND active=1`, name))
 }
+func (s *cacheStore) byNameMeta(ctx context.Context, name string) (cachedWork, error) {
+	return scanWorkMeta(s.db.QueryRowContext(ctx, `SELECT `+workMetaColumns+` FROM works WHERE name=? AND active=1`, name))
+}
+func (s *cacheStore) bySourceCode(ctx context.Context, code string) ([]cachedWork, error) {
+	rows, err := s.db.QueryContext(ctx,
+		`SELECT `+workColumns+` FROM works WHERE +active=1 AND name>=? AND name<? AND UPPER(TRIM(json_extract(data,'$.source_id')))=? LIMIT 2`,
+		code+" ", code+"!", code,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var result []cachedWork
+	for rows.Next() {
+		w, err := scanWork(rows)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, w)
+	}
+	return result, rows.Err()
+}
+func (s *cacheStore) worksBatch(ctx context.Context, lastID int64, rangeName string, withTracks bool, limit int) ([]cachedWork, error) {
+	cols := workMetaColumns
+	if withTracks {
+		cols = workColumns
+	}
+	query := `SELECT ` + cols + ` FROM works NOT INDEXED WHERE active=1 AND id<? ORDER BY id DESC LIMIT ?`
+	args := []any{lastID, limit}
+	if rangeName != "" {
+		query = `SELECT ` + cols + ` FROM works INDEXED BY works_range WHERE active=1 AND range_name=? AND id<? ORDER BY id DESC LIMIT ?`
+		args = []any{rangeName, lastID, limit}
+	}
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]cachedWork, 0, limit)
+	for rows.Next() {
+		w, err := scanWorkFields(rows, withTracks)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, w)
+	}
+	return result, rows.Err()
+}
 func (s *cacheStore) works(ctx context.Context) ([]cachedWork, error) {
 	return s.worksInRange(ctx, "")
 }
 func (s *cacheStore) worksInRange(ctx context.Context, rangeName string) ([]cachedWork, error) {
 	// Root listings never deserialize every track tree.
-	query := `SELECT name,data,active,'',tracks_at,error,retry_at,` + workModifiedColumn + ` FROM works WHERE active=1`
+	query := `SELECT name,data,active,0,tracks_at,error,retry_at,` + workModifiedColumn + ` FROM works WHERE active=1`
 	var args []any
 	if rangeName != "" {
 		query += ` AND range_name=?`
@@ -112,7 +180,7 @@ func (s *cacheStore) worksInRange(ctx context.Context, rangeName string) ([]cach
 	defer rows.Close()
 	var result []cachedWork
 	for rows.Next() {
-		w, err := scanWork(rows)
+		w, err := scanWorkMeta(rows)
 		if err != nil {
 			return nil, err
 		}
@@ -145,20 +213,22 @@ func saveModified(ctx context.Context, tx *sql.Tx, id, millis int64) error {
 	_, err := tx.ExecContext(ctx, `INSERT INTO work_changes(work_id,modified_at) VALUES(?,?) ON CONFLICT(work_id) DO UPDATE SET modified_at=MAX(work_changes.modified_at,excluded.modified_at)`, id, millis)
 	return err
 }
-func (s *cacheStore) upsertPage(ctx context.Context, works []work, generation string) error {
+func (s *cacheStore) upsertPage(ctx context.Context, works []work, generation string) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
 	now := time.Now().UnixMilli()
+	changed := false
 	for _, w := range works {
 		var oldName, oldData string
 		var active bool
 		err := tx.QueryRowContext(ctx, `SELECT name,data,active FROM works WHERE id=?`, int64(w.ID)).Scan(&oldName, &oldData, &active)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
+			return false, err
 		}
+		isNew := errors.Is(err, sql.ErrNoRows)
 		name := w.name()
 		// Multiple editions can share a source_id and title.
 		for seq := 0; ; seq++ {
@@ -168,40 +238,53 @@ func (s *cacheStore) upsertPage(ctx context.Context, works []work, generation st
 				break
 			}
 			if e != nil {
-				return e
+				return false, e
 			}
 			name = fmt.Sprintf("%s [%d]", w.name(), w.ID)
 			if seq > 0 {
 				name += fmt.Sprintf(" (%d)", seq+1)
 			}
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO works(id,name,data,seen,range_name) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,data=excluded.data,range_name=excluded.range_name,active=1,seen=CASE WHEN excluded.seen='' THEN works.seen ELSE excluded.seen END`, int64(w.ID), name, encode(w), generation, w.rangeName())
+		encoded := encode(w)
+		_, err = tx.ExecContext(ctx, `INSERT INTO works(id,name,data,seen,range_name) VALUES(?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,data=excluded.data,range_name=excluded.range_name,active=1,seen=CASE WHEN excluded.seen='' THEN works.seen ELSE excluded.seen END`, int64(w.ID), name, encoded, generation, w.rangeName())
 		if err != nil {
-			return err
+			return false, err
 		}
-		if oldData != encode(w) || oldName != name || !active {
+		if isNew || oldData != encoded || oldName != name || !active {
+			changed = true
 			if err := saveModified(ctx, tx, int64(w.ID), now); err != nil {
-				return err
+				return false, err
 			}
 		} else {
 			// Start tracking older cache entries on their next successful save.
 			if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO work_changes(work_id,modified_at) VALUES(?,?)`, int64(w.ID), now); err != nil {
-				return err
+				return false, err
 			}
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return changed, nil
 }
-func (s *cacheStore) finishFull(ctx context.Context, generation string) error {
+func (s *cacheStore) finishFull(ctx context.Context, generation string) (bool, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer tx.Rollback()
-	if _, err := tx.ExecContext(ctx, `UPDATE works SET active=0 WHERE seen<>?`, generation); err != nil {
-		return err
+	res, err := tx.ExecContext(ctx, `UPDATE works SET active=0 WHERE active=1 AND seen<>?`, generation)
+	if err != nil {
+		return false, err
 	}
-	return tx.Commit()
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, err
+	}
+	return affected > 0, nil
 }
 func (s *cacheStore) saveTracks(ctx context.Context, w cachedWork, nodes []track, now int64) error {
 	tx, err := s.db.BeginTx(ctx, nil)

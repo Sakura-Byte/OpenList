@@ -48,7 +48,8 @@ func sha256sum(s string) [32]byte { return sha256.Sum256([]byte(s)) }
 func seedWork(t *testing.T, d *ASMRONE, id int64, title string) cachedWork {
 	t.Helper()
 	w := work{ID: number(id), SourceID: fmt.Sprintf("RJ%06d", id), Title: title, Created: "2026-10-07"}
-	require.NoError(t, d.store.upsertPage(context.Background(), []work{w}, ""))
+	_, err := d.store.upsertPage(context.Background(), []work{w}, "")
+	require.NoError(t, err)
 	result, err := d.store.byID(context.Background(), id)
 	require.NoError(t, err)
 	return result
@@ -275,4 +276,71 @@ func TestReadmeAndDuplicateNames(t *testing.T) {
 	data, _ := io.ReadAll(reader)
 	reader.Close()
 	require.Equal(t, "# Info", string(data))
+}
+
+func TestCrawlerTraversalIsCacheOnlyAndMetaSkipsTracks(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		io.WriteString(w, `[]`)
+	}))
+	defer server.Close()
+	d := newTestDriver(t, server.URL, t.TempDir())
+	ctx := context.Background()
+	crawlerCtx := driver.WithCrawlerTraversal(ctx)
+
+	_, err := d.store.upsertPage(ctx, []work{{
+		ID:       33,
+		SourceID: "RJ000033",
+		Title:    "Crawler",
+		Created:  "2026-10-07",
+		Cover:    "https://media.example/cover.jpg",
+	}}, "gen")
+	require.NoError(t, err)
+	cw, err := d.store.byID(ctx, 33)
+	require.NoError(t, err)
+
+	// Work without tracks: crawler never triggers upstream loadTracks, still sees README.md and cover.jpg.
+	dirObj, err := d.Get(crawlerCtx, cw.path())
+	require.NoError(t, err)
+	children, err := d.List(crawlerCtx, dirObj, model.ListArgs{Refresh: true})
+	require.NoError(t, err)
+	require.Len(t, children, 2)
+	_, err = d.Get(crawlerCtx, cw.path()+"/README.md")
+	require.NoError(t, err)
+	_, err = d.Get(crawlerCtx, cw.path()+"/cover.jpg")
+	require.NoError(t, err)
+	_, err = d.Get(crawlerCtx, cw.path()+"/missing.mp3")
+	require.Error(t, err)
+	require.Zero(t, requests.Load())
+
+	// Corrupt tracks JSON on disk: len(parts)==2 Get via byNameMeta does NOT unmarshal tracks.
+	_, err = d.store.db.Exec(`UPDATE works SET tracks='not-valid-json' WHERE id=33`)
+	require.NoError(t, err)
+	metaObj, err := d.Get(ctx, cw.path())
+	require.NoError(t, err)
+	require.Equal(t, cw.name(), metaObj.GetName())
+	meta, err := d.store.byNameMeta(ctx, cw.name())
+	require.NoError(t, err)
+	require.True(t, meta.HasTracks)
+	require.Nil(t, meta.Tracks)
+
+	// Valid nested tracks: list() on subfolder traverses in memory directly.
+	require.NoError(t, d.store.saveTracks(ctx, cw, []track{{
+		Type:  "folder",
+		Title: "Disc 1",
+		Children: []track{{
+			Type:   "audio",
+			Title:  "01.flac",
+			Size:   456,
+			Stream: "https://media.example/01.flac",
+		}},
+	}}, time.Now().Unix()))
+	subObj, err := d.Get(crawlerCtx, cw.path()+"/Disc 1")
+	require.NoError(t, err)
+	subChildren, err := d.List(crawlerCtx, subObj, model.ListArgs{})
+	require.NoError(t, err)
+	require.Len(t, subChildren, 1)
+	require.Equal(t, "01.flac", subChildren[0].GetName())
+	require.Zero(t, requests.Load())
 }

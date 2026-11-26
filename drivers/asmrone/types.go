@@ -80,6 +80,7 @@ func (w work) rangeName() string {
 	return fmt.Sprintf("RJ%0*d~RJ%0*d", width, start, width, start+9999)
 }
 func (w work) modified() time.Time { t, _ := time.Parse("2006-01-02", w.Created); return t }
+
 // cover prefers the 560x420 main image; the sample image is only 100x100.
 func (w work) cover() string {
 	if w.Cover != "" {

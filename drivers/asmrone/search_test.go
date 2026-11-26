@@ -71,3 +71,46 @@ func TestCacheSearchBatchUsesPrimaryKeyAndJSONPrefilterIsLiteral(t *testing.T) {
 	require.Len(t, nodes, 1)
 	require.Equal(t, name, nodes[0].Name)
 }
+
+func TestSearchCoverAndReadmeSkipUnrelatedTrackUnmarshal(t *testing.T) {
+	d := newTestDriver(t, "http://127.0.0.1:1", t.TempDir())
+	ctx := context.Background()
+	_, err := d.store.upsertPage(ctx, []work{{
+		ID:       10,
+		SourceID: "RJ000010",
+		Title:    "Alpha",
+		Created:  "2026-10-07",
+		Cover:    "https://media.example/10.jpg",
+	}}, "gen")
+	require.NoError(t, err)
+	_, err = d.store.upsertPage(ctx, []work{{
+		ID:       11,
+		SourceID: "RJ000011",
+		Title:    "Beta",
+		Created:  "2026-10-07",
+		Cover:    "https://media.example/11.jpg",
+	}}, "gen")
+	require.NoError(t, err)
+
+	// Put invalid JSON in tracks for ID=10 without "cover.jpg" or "readme.md":
+	// searching "cover", ".jpg", or "readme" must NOT unmarshal it.
+	_, err = d.store.db.Exec(`UPDATE works SET tracks='invalid-json-track.mp3' WHERE id=10`)
+	require.NoError(t, err)
+
+	// ID=11 has real cover.jpg & README.md tracks claiming those names.
+	w11, err := d.store.byID(ctx, 11)
+	require.NoError(t, err)
+	require.NoError(t, d.store.saveTracks(ctx, w11, []track{
+		{Title: "cover.jpg", Type: "image", Size: 55},
+		{Title: "README.md", Type: "text", Size: 88},
+	}, 1))
+
+	for _, kw := range []string{"cover", ".jpg", "readme"} {
+		var nodes []model.SearchNode
+		require.NoError(t, d.SearchCached(ctx, model.SearchReq{Parent: "/", Keywords: kw, Scope: 2}, func(n model.SearchNode) error {
+			nodes = append(nodes, n)
+			return nil
+		}), "keyword=%s", kw)
+		require.Len(t, nodes, 2, "keyword=%s should return one match per work without duplicate virtuals", kw)
+	}
+}

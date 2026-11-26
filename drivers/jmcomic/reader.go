@@ -2,6 +2,7 @@ package jmcomic
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -56,7 +57,8 @@ func (d *JMComic) Other(ctx context.Context, args model.OtherArgs) (any, error) 
 			return nil, e
 		}
 	}
-	if opts.Refresh {
+	crawler := driver.IsCrawlerTraversal(c)
+	if opts.Refresh && !crawler {
 		d.mu.Lock()
 		if d.readerRefresh == nil {
 			d.readerRefresh = map[string]time.Time{}
@@ -73,30 +75,44 @@ func (d *JMComic) Other(ctx context.Context, args model.OtherArgs) (any, error) 
 	if e != nil {
 		return nil, e
 	}
-	dt, e := d.loadDetail(c, a, opts.Refresh && o.chapterID == "", true)
-	missing := errors.Is(e, errNoAlbumDetail) && o.chapterID == ""
-	if missing {
+	var dt detail
+	var missing bool
+	if crawler {
 		if a.Detail != nil {
 			dt = *a.Detail
 		} else {
+			missing = true
 			dt = detail{ID: a.Album.ID, Name: a.Album.Name}
 			if a.Album.Author != "" {
 				dt.Authors = []string{a.Album.Author}
 			}
 		}
-	} else if e != nil {
-		return nil, e
-	}
-	if d.coverURL(a.Album) == "" && (a.Album.Image == "" || strings.HasPrefix(a.Album.Image, "/")) {
-		// Cached details may predate the image-host cache. Bootstrap metadata
-		// once on explicit reader access; ordinary lists never fetch settings.
-		_ = d.ensureSession(c, true)
+	} else {
+		dt, e = d.loadDetail(c, a, opts.Refresh && o.chapterID == "", true)
+		missing = errors.Is(e, errNoAlbumDetail) && o.chapterID == ""
+		if missing {
+			if a.Detail != nil {
+				dt = *a.Detail
+			} else {
+				dt = detail{ID: a.Album.ID, Name: a.Album.Name}
+				if a.Album.Author != "" {
+					dt.Authors = []string{a.Album.Author}
+				}
+			}
+		} else if e != nil {
+			return nil, e
+		}
+		if d.coverURL(a.Album) == "" && (a.Album.Image == "" || strings.HasPrefix(a.Album.Image, "/")) {
+			// Cached details may predate the image-host cache. Bootstrap metadata
+			// once on explicit reader access; ordinary lists never fetch settings.
+			_ = d.ensureSession(c, true)
+		}
 	}
 	albumPath := o.Path
 	if o.chapterID != "" {
 		albumPath = path.Dir(o.Path)
 	}
-	r := &driver.JMReaderManifest{Source: d.fingerprint, Mode: d.Mode, AlbumID: o.albumID, ChapterID: o.chapterID, AlbumPath: albumPath, Title: a.Album.Name, Description: dt.Description, Authors: dt.Authors, Tags: dt.Tags, Date: a.Album.Date, Updated: int64(a.Album.Updated), Cover: d.coverURL(a.Album), Chapters: []driver.JMReaderChapter{}, Pages: []driver.JMReaderPage{}}
+	r := &driver.JMReaderManifest{Source: d.fingerprint, Mode: d.Mode, AlbumID: o.albumID, ChapterID: o.chapterID, AlbumPath: albumPath, CanonicalPath: a.Album.canonical(), Title: a.Album.Name, Description: dt.Description, Authors: dt.Authors, Tags: dt.Tags, Date: a.Album.Date, Updated: int64(a.Album.Updated), Cover: d.coverURL(a.Album), Chapters: []driver.JMReaderChapter{}, Pages: []driver.JMReaderPage{}}
 	r.Unavailable = missing
 	for _, tag := range dt.Tags {
 		if strings.TrimSpace(tag) != "" {
@@ -107,7 +123,15 @@ func (d *JMComic) Other(ctx context.Context, args model.OtherArgs) (any, error) 
 		r.Chapters = append(r.Chapters, driver.JMReaderChapter{ID: string(ch.ID), Name: ch.Name, Path: path.Join(albumPath, ch.name(i))})
 	}
 	if o.chapterID != "" {
-		tree, e := d.loadTree(c, a, o.chapterID, opts.Refresh, true)
+		var tree chapterTree
+		if crawler {
+			tree, e = d.store.tree(c, o.chapterID)
+			if errors.Is(e, sql.ErrNoRows) {
+				e = nil
+			}
+		} else {
+			tree, e = d.loadTree(c, a, o.chapterID, opts.Refresh, true)
+		}
 		if e != nil {
 			return nil, e
 		}

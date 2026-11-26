@@ -72,7 +72,22 @@ func isSearchNodeAccessible(user *model.User, node model.SearchNode, password st
 	if !utils.IsSubPath(user.BasePath, node.Parent) {
 		return false
 	}
-	if node.AccessPath != "" {
+	if len(node.AccessPaths) > 0 {
+		anyAccessible := false
+		for _, ap := range node.AccessPaths {
+			if ap == "" {
+				continue
+			}
+			aliasNode := model.SearchNode{Parent: path.Dir(ap), Name: path.Base(ap), IsDir: node.IsDir}
+			if isSearchNodeAccessible(user, aliasNode, password, resolveMeta) {
+				anyAccessible = true
+				break
+			}
+		}
+		if !anyAccessible {
+			return false
+		}
+	} else if node.AccessPath != "" {
 		aliasNode := model.SearchNode{Parent: path.Dir(node.AccessPath), Name: path.Base(node.AccessPath), IsDir: node.IsDir}
 		if !isSearchNodeAccessible(user, aliasNode, password, resolveMeta) {
 			return false
