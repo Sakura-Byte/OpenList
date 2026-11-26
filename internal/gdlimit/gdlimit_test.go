@@ -144,13 +144,38 @@ func TestIPv6PrefixCountsAsOneIP(t *testing.T) {
 	}
 }
 
-func TestLimitZeroDisablesAndAuthorsAreRecorded(t *testing.T) {
+func TestLimitZeroTurnsOffLimitAndStats(t *testing.T) {
 	setup(t, 0)
 	ctx := context.Background()
 	for i := range 3 {
 		if !Admit(ctx, "1.2.3.4", fmt.Sprintf("/3D/alice/%d.mp4", i)).Allowed {
 			t.Fatal("limit 0 means off")
 		}
+	}
+	rows, err := TopAuthors(StatsArea, 7, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 0 {
+		t.Fatalf("limit 0 must not record authors, got %+v", rows)
+	}
+	if q := CurrentQuota(ctx, "1.2.3.4", "/3D/alice/0.mp4"); q != nil {
+		t.Fatalf("limit 0 must report no quota, got %+v", q)
+	}
+	counts, err := db.ListGDDownloadCounts(hashIP("1.2.3.4"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(counts) != 0 {
+		t.Fatalf("limit 0 must not count downloads, got %+v", counts)
+	}
+}
+
+func TestAuthorsAreRecorded(t *testing.T) {
+	setup(t, 50)
+	ctx := context.Background()
+	for i := range 3 {
+		Admit(ctx, "1.2.3.4", fmt.Sprintf("/3D/alice/%d.mp4", i))
 	}
 	Admit(ctx, "1.2.3.4", "/3D/bob/1.mp4")
 	Admit(ctx, "1.2.3.4", "/3D/loose-file.mp4")
@@ -161,8 +186,5 @@ func TestLimitZeroDisablesAndAuthorsAreRecorded(t *testing.T) {
 	}
 	if len(rows) != 2 || rows[0].Author != "alice" || rows[0].Count != 3 || rows[0].Bytes != 300 || rows[1].Author != "bob" {
 		t.Fatalf("unexpected report: %+v", rows)
-	}
-	if q := CurrentQuota(ctx, "1.2.3.4", "/Galgames/x/1.bin"); q != nil {
-		t.Fatalf("limit 0 must report no quota, got %+v", q)
 	}
 }

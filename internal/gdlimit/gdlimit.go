@@ -67,7 +67,8 @@ func Admit(ctx context.Context, ip, path string) Decision {
 	path = utils.FixAndCleanPath(path)
 	limit := setting.GetInt(conf.GDDownloadIPDailyLimit, 0)
 	ipKey := hashIP(ip)
-	if ipKey == "" {
+	// a limit of 0 turns the whole feature off, author stats included
+	if limit <= 0 || ipKey == "" {
 		return Decision{Allowed: true, Limit: limit}
 	}
 	key := ipKey + "\x00" + path
