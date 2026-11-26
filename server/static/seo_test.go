@@ -613,3 +613,21 @@ func TestUpdateIndexInlineBootstrapHydration(t *testing.T) {
 	require.True(t, payload.Initialized)
 	_ = env
 }
+
+func TestRewriteStaticAssetPrefixForCDNAndSubpath(t *testing.T) {
+	sample := `<!doctype html><html><head><link rel="modulepreload" crossorigin href="/assets/vendor-123.js"><link rel="stylesheet" href="/assets/index-123.css"></head><body><script type="module" crossorigin src="/assets/index-123.js"></script></body></html>`
+
+	// Root deployment keeps root-anchored /assets/... untouched
+	require.Equal(t, sample, rewriteStaticAssetPrefix(sample, SiteConfig{Cdn: "", BasePath: "/"}))
+
+	// Subpath deployment prefixes /sub/assets/... preserving modulepreload
+	subOut := rewriteStaticAssetPrefix(sample, SiteConfig{Cdn: "", BasePath: "/sub"})
+	require.Contains(t, subOut, `href="/sub/assets/vendor-123.js"`)
+	require.Contains(t, subOut, `href="/sub/assets/index-123.css"`)
+	require.Contains(t, subOut, `src="/sub/assets/index-123.js"`)
+
+	// CDN deployment prefixes CDN URL directly preserving modulepreload
+	cdnOut := rewriteStaticAssetPrefix(sample, SiteConfig{Cdn: "https://cdn.example.com/", BasePath: "/sub"})
+	require.Contains(t, cdnOut, `href="https://cdn.example.com/assets/vendor-123.js"`)
+	require.Contains(t, cdnOut, `src="https://cdn.example.com/assets/index-123.js"`)
+}

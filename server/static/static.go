@@ -191,8 +191,25 @@ func initIndex(siteConfig SiteConfig) {
 		"base_path: undefined":  fmt.Sprintf("base_path: '%s'", siteConfig.BasePath),
 		`href="/manifest.json"`: fmt.Sprintf(`href="%s"`, manifestPath),
 	}
-	conf.RawIndexHtml = replaceStrings(conf.RawIndexHtml, replaceMap)
+	conf.RawIndexHtml = rewriteStaticAssetPrefix(replaceStrings(conf.RawIndexHtml, replaceMap), siteConfig)
 	UpdateIndex()
+}
+
+func rewriteStaticAssetPrefix(rawHTML string, siteConfig SiteConfig) string {
+	assetPrefix := strings.TrimRight(strings.TrimSpace(siteConfig.Cdn), "/")
+	if assetPrefix == "" && siteConfig.BasePath != "" && siteConfig.BasePath != "/" {
+		assetPrefix = strings.TrimRight(siteConfig.BasePath, "/")
+	}
+	if assetPrefix == "" {
+		return rawHTML
+	}
+	replacer := strings.NewReplacer(
+		`src="/assets/`, `src="`+assetPrefix+`/assets/`,
+		`href="/assets/`, `href="`+assetPrefix+`/assets/`,
+		`src="./assets/`, `src="`+assetPrefix+`/assets/`,
+		`href="./assets/`, `href="`+assetPrefix+`/assets/`,
+	)
+	return replacer.Replace(rawHTML)
 }
 
 func UpdateIndex() {
