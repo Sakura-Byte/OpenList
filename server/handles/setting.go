@@ -139,6 +139,7 @@ func DeleteSetting(c *gin.Context) {
 		common.ErrorResp(c, err, 500)
 		return
 	}
+	static.UpdateIndex()
 	common.SuccessResp(c)
 }
 

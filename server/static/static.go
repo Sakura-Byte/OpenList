@@ -1,22 +1,111 @@
 package static
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"io/fs"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/OpenListTeam/OpenList/v4/drivers/base"
+	"github.com/OpenListTeam/OpenList/v4/internal/archive/tool"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
+	"github.com/OpenListTeam/OpenList/v4/internal/db"
+	"github.com/OpenListTeam/OpenList/v4/internal/model"
+	"github.com/OpenListTeam/OpenList/v4/internal/op"
 	"github.com/OpenListTeam/OpenList/v4/internal/setting"
 	"github.com/OpenListTeam/OpenList/v4/pkg/utils"
 	"github.com/OpenListTeam/OpenList/v4/public"
 	"github.com/gin-gonic/gin"
+	"gorm.io/gorm"
 )
+
+func init() {
+	op.RegisterSettingChangingCallback(func() {
+		if conf.RawIndexHtml != "" {
+			UpdateIndex()
+		}
+	})
+}
+
+type bootstrapPayload struct {
+	Settings          map[string]string       `json:"settings"`
+	ArchiveExtensions []string                `json:"archive_extensions"`
+	Initialized       bool                    `json:"initialized"`
+	Notices           model.PublicNoticesResp `json:"notices"`
+	Promotions        []model.Promotion       `json:"promotions"`
+}
+
+var jsLineSepReplacer = strings.NewReplacer(
+	"\u2028", `\u2028`,
+	"\u2029", `\u2029`,
+)
+
+func buildBootstrapScript() string {
+	payload := bootstrapPayload{
+		Settings:          map[string]string{},
+		ArchiveExtensions: make([]string, 0, len(tool.Tools)),
+		Initialized:       true,
+		Notices: model.PublicNoticesResp{
+			Active:  []model.Notice{},
+			History: []model.Notice{},
+		},
+		Promotions: []model.Promotion{},
+	}
+	for ext := range tool.Tools {
+		payload.ArchiveExtensions = append(payload.ArchiveExtensions, ext)
+	}
+	slices.Sort(payload.ArchiveExtensions)
+
+	if db.GetDb() != nil {
+		if pubSettings := op.GetPublicSettingsMap(); pubSettings != nil {
+			payload.Settings = pubSettings
+		}
+		if _, err := op.GetAdmin(); err != nil && errors.Is(err, gorm.ErrRecordNotFound) {
+			payload.Initialized = false
+		}
+		if notices, err := op.GetPublicNotices(time.Now()); err == nil {
+			payload.Notices = notices
+		}
+		if promos, err := op.GetPublicPromotions(); err == nil && promos != nil {
+			payload.Promotions = promos
+		}
+	}
+
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(true)
+	if err := enc.Encode(payload); err != nil {
+		return ""
+	}
+	encoded := strings.TrimRight(buf.String(), "\r\n")
+	encoded = jsLineSepReplacer.Replace(encoded)
+	return `<script id="openlist-bootstrap">window.__OPENLIST_BOOTSTRAP__=` + encoded + `;</script>`
+}
+
+func injectBeforeHeadEnd(doc, tag string) string {
+	if tag == "" {
+		return doc
+	}
+	lower := strings.ToLower(doc)
+	if idx := strings.Index(lower, "</head>"); idx >= 0 {
+		return doc[:idx] + tag + doc[idx:]
+	}
+	if idx := strings.Index(lower, "<body"); idx >= 0 {
+		return doc[:idx] + "<head>" + tag + "</head>" + doc[idx:]
+	}
+	if idx := strings.Index(lower, "</html>"); idx >= 0 {
+		return doc[:idx] + "<head>" + tag + "</head>" + doc[idx:]
+	}
+	return doc + tag
+}
 
 type ManifestIcon struct {
 	Src   string `json:"src"`
@@ -107,6 +196,9 @@ func initIndex(siteConfig SiteConfig) {
 }
 
 func UpdateIndex() {
+	if conf.RawIndexHtml == "" {
+		return
+	}
 	utils.Log.Debug("Updating index.html with settings...")
 	favicon := setting.GetStr(conf.Favicon)
 	logo := strings.Split(setting.GetStr(conf.Logo), "\n")[0]
@@ -118,10 +210,12 @@ func UpdateIndex() {
 	replaceMap1 := map[string]string{
 		"https://res.oplist.org/logo/logo.svg": favicon,
 		"https://res.oplist.org/logo/logo.png": logo,
-		"Loading...":                           title,
+		"Loading...":                           html.EscapeString(title),
 		"main_color: undefined":                fmt.Sprintf("main_color: '%s'", mainColor),
 	}
-	conf.ManageHtml = replaceStrings(conf.RawIndexHtml, replaceMap1)
+	bootstrapScript := buildBootstrapScript()
+	manageHtml := replaceStrings(conf.RawIndexHtml, replaceMap1)
+	conf.ManageHtml = injectBeforeHeadEnd(manageHtml, bootstrapScript)
 	utils.Log.Debug("Applying replacements for manage pages...")
 	replaceMap2 := map[string]string{
 		"<!-- customize head -->": customizeHead,

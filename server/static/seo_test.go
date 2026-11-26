@@ -2,14 +2,18 @@ package static
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	_ "github.com/OpenListTeam/OpenList/v4/drivers/local"
 	"github.com/OpenListTeam/OpenList/v4/internal/conf"
 	"github.com/OpenListTeam/OpenList/v4/internal/db"
 	"github.com/OpenListTeam/OpenList/v4/internal/driver"
@@ -388,4 +392,224 @@ func TestSEOHiddenPasswordDisabledGuestAndSubpath(t *testing.T) {
 	require.Equal(t, http.StatusOK, rec.Code)
 	require.Empty(t, rec.Header().Get("X-Robots-Tag"))
 	require.False(t, called)
+}
+
+type slowListingDriverMock struct {
+	model.Storage
+	driver.RootPath
+}
+
+func (d *slowListingDriverMock) Config() driver.Config {
+	return driver.Config{Name: "SlowListingMock", DefaultRoot: "/", NoCache: true, NoUpload: true}
+}
+func (d *slowListingDriverMock) GetAddition() driver.Additional { return &d.RootPath }
+func (d *slowListingDriverMock) Init(context.Context) error     { return nil }
+func (d *slowListingDriverMock) Drop(context.Context) error     { return nil }
+func (d *slowListingDriverMock) List(ctx context.Context, dir model.Obj, args model.ListArgs) ([]model.Obj, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(500 * time.Millisecond):
+		return []model.Obj{&model.Object{Name: "too-slow.zip", Size: 100}}, nil
+	}
+}
+func (d *slowListingDriverMock) Link(context.Context, model.Obj, model.LinkArgs) (*model.Link, error) {
+	return nil, nil
+}
+
+func TestUniversal4TierSEOFallbackJSONLDNoscriptAndAdIsolation(t *testing.T) {
+	env := setupSEOTestEnv(t)
+	conf.IndexHtml = `<!doctype html><html><head><title>Loading...</title></head><body><noscript>You need to enable JavaScript to run this app.</noscript><div id="root"></div></body></html>`
+
+	require.NoError(t, op.SaveSettingItems([]model.SettingItem{
+		{Key: conf.SiteTitle, Value: "ACG Database", Flag: model.PUBLIC},
+		{Key: conf.SiteDescription, Value: "ACG Database 收录 Anime、ASMR、Galgame 等资源。", Flag: model.PUBLIC},
+	}))
+
+	// Seed active Notice & Promotion to prove 100% physical isolation from SEO output!
+	require.NoError(t, op.CreateNotice(&model.Notice{
+		Title:    "NOTICE_SECRET_BANNER",
+		Summary:  "NOTICE_NEVER_IN_SEO",
+		Content:  "存储维护通知正文",
+		Severity: "critical",
+		Enabled:  true,
+	}))
+	require.NoError(t, op.CreatePromotion(&model.Promotion{
+		Slot:     "header_banner",
+		Title:    "PROMO_AD_HEADLINE_99",
+		Subtitle: "PROMO_NEVER_IN_SEO",
+		Enabled:  true,
+	}))
+
+	// Mount real Local storage (no SEOResolver) + Slow storage
+	localRoot := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(localRoot, "Galgames", "SubFolder"), 0o700))
+	require.NoError(t, os.MkdirAll(filepath.Join(localRoot, "EmptyDir"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(localRoot, "Galgames", "work.7z"), make([]byte, 2048), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(localRoot, "Galgames", "pv.mp4"), make([]byte, 4096), 0o600))
+	require.NoError(t, os.MkdirAll(filepath.Join(localRoot, "WithMeta"), 0o700))
+
+	localAdd, err := json.Marshal(map[string]string{"root_folder_path": localRoot})
+	require.NoError(t, err)
+	localID, err := op.CreateStorage(context.Background(), model.Storage{
+		Driver:    "Local",
+		MountPath: "/local",
+		Addition:  string(localAdd),
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = op.DeleteStorageById(context.Background(), localID) })
+
+	op.RegisterDriver(func() driver.Driver { return &slowListingDriverMock{} })
+	slowID, err := op.CreateStorage(context.Background(), model.Storage{
+		Driver:    "SlowListingMock",
+		MountPath: "/slow",
+		Addition:  `{"root_folder_path":"/"}`,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = op.DeleteStorageById(context.Background(), slowID) })
+
+	// 1. Root path "/" uses site_description, emits OG/Twitter/JSON-LD, and replaces <noscript>
+	rec := env.do(http.MethodGet, "/")
+	require.Equal(t, http.StatusOK, rec.Code)
+	body := rec.Body.String()
+	require.Contains(t, body, `<title>ACG Database</title>`)
+	require.Contains(t, body, `<meta name="description" content="ACG Database 收录 Anime、ASMR、Galgame 等资源。" />`)
+	require.Contains(t, body, `<meta property="og:site_name" content="ACG Database" />`)
+	require.Contains(t, body, `<meta property="og:type" content="website" />`)
+	require.Contains(t, body, `<meta name="twitter:card" content="summary" />`)
+	require.Contains(t, body, `<script type="application/ld+json">`)
+	require.NotContains(t, body, "You need to enable JavaScript to run this app.")
+	require.Contains(t, body, `<h1>ACG Database</h1>`)
+	require.NotContains(t, body, "NOTICE_NEVER_IN_SEO")
+	require.NotContains(t, body, "PROMO_NEVER_IN_SEO")
+	require.NotContains(t, body, "PROMO_AD_HEADLINE_99")
+
+	// 2. Tier 2: Meta SourceNote + Header with nested data-nosnippet ad block, Markdown links, and emoji clutter
+	require.NoError(t, op.CreateMeta(&model.Meta{
+		Path:       "/local/WithMeta",
+		SourceNote: "来自 [星屑汉化组](https://group.example/post)",
+		Header:     `<div class="ad-banner" data-nosnippet><div style="border-radius:12px">INLINE_AD_NOSNIPPET 12元/月</div></div> 🚀 **高清重制合集**，请使用 7-Zip 解压 🔥`,
+	}))
+	rec = env.do(http.MethodGet, "/local/WithMeta")
+	require.Equal(t, http.StatusOK, rec.Code)
+	body = rec.Body.String()
+	require.Contains(t, body, "来自 星屑汉化组")
+	require.Contains(t, body, "高清重制合集，请使用 7-Zip 解压")
+	require.NotContains(t, body, "INLINE_AD_NOSNIPPET")
+	require.NotContains(t, body, "https://group.example")
+	require.NotContains(t, body, "🚀")
+	require.NotContains(t, body, "🔥")
+
+	// 3. Tier 3: Directory summary ("包含 X 个文件夹、Y 个文件：...") + JSON-LD CollectionPage & BreadcrumbList
+	rec = env.do(http.MethodGet, "/local/Galgames")
+	require.Equal(t, http.StatusOK, rec.Code)
+	body = rec.Body.String()
+	require.Contains(t, body, "包含 1 个文件夹、2 个文件：")
+	require.Contains(t, body, "SubFolder")
+	require.Contains(t, body, "work.7z")
+	require.Contains(t, body, `<meta property="og:type" content="website" />`)
+	require.Contains(t, body, `<nav aria-label="Breadcrumb">`)
+	require.Contains(t, body, `href="https://openlist.example/local/Galgames"`)
+
+	ldStart := strings.Index(body, `<script type="application/ld+json">`)
+	require.GreaterOrEqual(t, ldStart, 0)
+	ldContent := body[ldStart+len(`<script type="application/ld+json">`):]
+	ldEnd := strings.Index(ldContent, `</script>`)
+	require.Greater(t, ldEnd, 0)
+	var parsedLD map[string]any
+	require.NoError(t, json.Unmarshal([]byte(ldContent[:ldEnd]), &parsedLD))
+	require.Equal(t, "https://schema.org", parsedLD["@context"])
+	graph, ok := parsedLD["@graph"].([]any)
+	require.True(t, ok)
+	require.Len(t, graph, 2)
+
+	// 4. Tier 3: Single file summary ("filename · size · type") + og:type=article + MediaObject JSON-LD
+	rec = env.do(http.MethodGet, "/local/Galgames/work.7z")
+	require.Equal(t, http.StatusOK, rec.Code)
+	body = rec.Body.String()
+	require.Contains(t, body, "work.7z · 2.0 KB · 压缩包")
+	require.Contains(t, body, `<meta property="og:type" content="article" />`)
+	require.Contains(t, body, `"@type":"MediaObject"`)
+
+	// 5. Tier 3 timeout <= 80ms falls back cleanly to Tier 4 without blocking SSR!
+	start := time.Now()
+	rec = env.do(http.MethodGet, "/slow")
+	elapsed := time.Since(start)
+	require.Equal(t, http.StatusOK, rec.Code)
+	require.Less(t, elapsed, 250*time.Millisecond)
+	require.Contains(t, rec.Body.String(), `<meta name="description" content="ACG Database 收录 Anime、ASMR、Galgame 等资源。" />`)
+
+	// 6. Password-protected route must NOT emit JSON-LD or leak noscript content!
+	require.NoError(t, op.CreateMeta(&model.Meta{
+		Path:     "/local/SecretArea",
+		Password: "secret",
+		Readme:   "DO_NOT_LEAK_SECRET_README",
+	}))
+	rec = env.do(http.MethodGet, "/local/SecretArea")
+	require.Equal(t, http.StatusOK, rec.Code)
+	body = rec.Body.String()
+	require.Equal(t, "noindex", rec.Header().Get("X-Robots-Tag"))
+	require.NotContains(t, body, `application/ld+json`)
+	require.NotContains(t, body, "DO_NOT_LEAK_SECRET_README")
+	require.Contains(t, body, `<noscript>You need to enable JavaScript to run this app.</noscript>`)
+}
+
+func TestUpdateIndexInlineBootstrapHydration(t *testing.T) {
+	env := setupSEOTestEnv(t)
+	oldRaw := conf.RawIndexHtml
+	t.Cleanup(func() { conf.RawIndexHtml = oldRaw })
+
+	conf.RawIndexHtml = "<!doctype html><html><head><!-- customize head --><title>Loading...</title></head><body><div id=\"root\"></div><!-- customize body --></body></html>"
+
+	require.NoError(t, op.SaveSettingItems([]model.SettingItem{
+		{Key: conf.SiteTitle, Value: "BootstrapSite </script>", Flag: model.PUBLIC},
+		{Key: conf.AppearanceSurfaceMode, Value: "glass", Flag: model.PUBLIC},
+	}))
+	require.NoError(t, op.CreateNotice(&model.Notice{
+		Title:   "Active Notice",
+		Content: "Hello <script>alert(1)</script>\u2028Line\u2029End",
+		Enabled: true,
+	}))
+	require.NoError(t, op.CreatePromotion(&model.Promotion{
+		Slot:          "popup_ad",
+		Title:         "Promo 1",
+		CloseDelaySec: 99,
+		Enabled:       true,
+	}))
+	UpdateIndex()
+
+	for _, doc := range []string{conf.IndexHtml, conf.ManageHtml} {
+		require.Contains(t, doc, `<script id="openlist-bootstrap">window.__OPENLIST_BOOTSTRAP__=`)
+		require.NotContains(t, doc, "<script>alert(1)</script>")
+		require.NotContains(t, doc, "\u2028")
+		require.NotContains(t, doc, "\u2029")
+	}
+
+	// No admin user yet in setupSEOTestEnv -> initialized must be false!
+	prefix := `<script id="openlist-bootstrap">window.__OPENLIST_BOOTSTRAP__=`
+	idx := strings.Index(conf.IndexHtml, prefix)
+	require.GreaterOrEqual(t, idx, 0)
+	rest := conf.IndexHtml[idx+len(prefix):]
+	endIdx := strings.Index(rest, `;</script>`)
+	require.Greater(t, endIdx, 0)
+
+	var payload bootstrapPayload
+	require.NoError(t, json.Unmarshal([]byte(rest[:endIdx]), &payload))
+	require.False(t, payload.Initialized)
+	require.Equal(t, "glass", payload.Settings[conf.AppearanceSurfaceMode])
+	require.NotNil(t, payload.ArchiveExtensions)
+	require.Len(t, payload.Notices.Active, 1)
+	require.Len(t, payload.Promotions, 1)
+	require.Equal(t, 10, payload.Promotions[0].CloseDelaySec)
+
+	// Once an admin user is created and UpdateIndex runs, initialized becomes true!
+	admin := &model.User{Username: "admin", Role: model.ADMIN, BasePath: "/"}
+	require.NoError(t, op.CreateUser(admin))
+	UpdateIndex()
+	idx = strings.Index(conf.IndexHtml, prefix)
+	rest = conf.IndexHtml[idx+len(prefix):]
+	endIdx = strings.Index(rest, `;</script>`)
+	require.NoError(t, json.Unmarshal([]byte(rest[:endIdx]), &payload))
+	require.True(t, payload.Initialized)
+	_ = env
 }
